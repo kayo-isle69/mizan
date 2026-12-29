@@ -204,7 +204,7 @@ class OverlayService : Service() {
             }
         }
 
-        val text = TextView(this).apply {
+        val pillLabel = TextView(this).apply {
             setTextColor(Color.parseColor("#F5F1E8"))
             textSize = 13f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -212,7 +212,7 @@ class OverlayService : Service() {
         }
 
         pill.addView(dot)
-        pill.addView(text)
+        pill.addView(pillLabel)
 
         // --- Expanded Messenger Chat-Head Inspector Card ---
         val card = LinearLayout(this).apply {
@@ -384,7 +384,7 @@ class OverlayService : Service() {
         params = lp
         pillContainer = pill
         statusDot = dot
-        pillText = text
+        pillText = pillLabel
         cardContainer = card
         cardHeaderTitle = headerTitle
         cardTierBadge = tierBadge
