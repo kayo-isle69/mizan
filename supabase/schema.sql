@@ -260,3 +260,157 @@ begin
   end if;
 end;
 $$;
+
+-- Least-privilege scanner RPCs authenticated by MIZAN_OWNER_TOKEN (no service_role key required)
+create or replace function public.mizan_scanner_upsert_setup(
+  p_owner_token text,
+  p_symbol text,
+  p_asset_type text,
+  p_breakout_level double precision,
+  p_breakout_time timestamptz,
+  p_retest_low double precision,
+  p_retest_candle_time timestamptz,
+  p_candles_since integer,
+  p_retested boolean,
+  p_last_seen_time timestamptz
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform public._mizan_assert_owner(p_owner_token);
+  insert into public.mizan_active_setups (
+    symbol, asset_type, breakout_level, breakout_time,
+    retest_low, retest_candle_time, candles_since, retested, last_seen_time, updated_at
+  )
+  values (
+    p_symbol, p_asset_type, p_breakout_level, p_breakout_time,
+    p_retest_low, p_retest_candle_time, p_candles_since, p_retested, p_last_seen_time, now()
+  )
+  on conflict (symbol) do update set
+    asset_type = excluded.asset_type,
+    breakout_level = excluded.breakout_level,
+    breakout_time = excluded.breakout_time,
+    retest_low = excluded.retest_low,
+    retest_candle_time = excluded.retest_candle_time,
+    candles_since = excluded.candles_since,
+    retested = excluded.retested,
+    last_seen_time = excluded.last_seen_time,
+    updated_at = now();
+end;
+$$;
+
+create or replace function public.mizan_scanner_delete_setup(
+  p_owner_token text,
+  p_symbol text
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform public._mizan_assert_owner(p_owner_token);
+  delete from public.mizan_active_setups where symbol = p_symbol;
+end;
+$$;
+
+create or replace function public.mizan_scanner_insert_signal(
+  p_owner_token text,
+  p_tier integer,
+  p_symbol text,
+  p_asset_type text,
+  p_shariah_status text,
+  p_entry_price double precision,
+  p_stop_loss double precision,
+  p_tp_2r double precision,
+  p_atr14 double precision,
+  p_rsi14 double precision,
+  p_ema7 double precision,
+  p_ema14 double precision,
+  p_ema28 double precision,
+  p_volume_ratio double precision,
+  p_reason_summary text,
+  p_position_qty double precision,
+  p_risk_usd double precision,
+  p_provider_used text
+)
+returns public.mizan_signals
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  inserted_row public.mizan_signals;
+begin
+  perform public._mizan_assert_owner(p_owner_token);
+  insert into public.mizan_signals (
+    tier, symbol, asset_type, shariah_status,
+    entry_price, stop_loss, tp_2r, atr14, rsi14,
+    ema7, ema14, ema28, volume_ratio, reason_summary,
+    position_qty, risk_usd, provider_used, acknowledged
+  )
+  values (
+    p_tier, p_symbol, p_asset_type, p_shariah_status,
+    p_entry_price, p_stop_loss, p_tp_2r, p_atr14, p_rsi14,
+    p_ema7, p_ema14, p_ema28, p_volume_ratio, p_reason_summary,
+    p_position_qty, p_risk_usd, p_provider_used, false
+  )
+  returning * into inserted_row;
+  return inserted_row;
+end;
+$$;
+
+create or replace function public.mizan_scanner_get_shariah(
+  p_owner_token text,
+  p_cache_key text
+)
+returns setof public.mizan_shariah_cache
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform public._mizan_assert_owner(p_owner_token);
+  return query
+    select * from public.mizan_shariah_cache
+    where cache_key = p_cache_key
+    limit 1;
+end;
+$$;
+
+create or replace function public.mizan_scanner_upsert_shariah(
+  p_owner_token text,
+  p_cache_key text,
+  p_compliant boolean,
+  p_status text
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform public._mizan_assert_owner(p_owner_token);
+  insert into public.mizan_shariah_cache (cache_key, compliant, status, checked_at)
+  values (p_cache_key, p_compliant, p_status, now())
+  on conflict (cache_key) do update set
+    compliant = excluded.compliant,
+    status = excluded.status,
+    checked_at = now();
+end;
+$$;
+
+revoke all on function public.mizan_scanner_upsert_setup(text, text, text, double precision, timestamptz, double precision, timestamptz, integer, boolean, timestamptz) from public;
+revoke all on function public.mizan_scanner_delete_setup(text, text) from public;
+revoke all on function public.mizan_scanner_insert_signal(text, integer, text, text, text, double precision, double precision, double precision, double precision, double precision, double precision, double precision, double precision, double precision, text, double precision, double precision, text) from public;
+revoke all on function public.mizan_scanner_get_shariah(text, text) from public;
+revoke all on function public.mizan_scanner_upsert_shariah(text, text, boolean, text) from public;
+
+grant execute on function public.mizan_scanner_upsert_setup(text, text, text, double precision, timestamptz, double precision, timestamptz, integer, boolean, timestamptz) to anon, authenticated, service_role;
+grant execute on function public.mizan_scanner_delete_setup(text, text) to anon, authenticated, service_role;
+grant execute on function public.mizan_scanner_insert_signal(text, integer, text, text, text, double precision, double precision, double precision, double precision, double precision, double precision, double precision, double precision, double precision, text, double precision, double precision, text) to anon, authenticated, service_role;
+grant execute on function public.mizan_scanner_get_shariah(text, text) to anon, authenticated, service_role;
+grant execute on function public.mizan_scanner_upsert_shariah(text, text, boolean, text) to anon, authenticated, service_role;

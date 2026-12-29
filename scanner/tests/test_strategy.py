@@ -45,6 +45,7 @@ def _dummy_settings(sharlife_key: str = "test_key", stock_api: bool = False) -> 
         supabase_url="",
         supabase_service_key="",
         supabase_anon_key="",
+        mizan_owner_token="",
         sharlife_api_key=sharlife_key,
         sharlife_stock_api_enabled=stock_api,
         massive_api_key="",

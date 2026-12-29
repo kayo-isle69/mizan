@@ -24,12 +24,21 @@ from scanner.strategy import evaluate_asset, market_filter_ok
 
 
 def _make_db(settings: Settings, dry_run: bool) -> SupabaseDB | None:
+    if settings.supabase_url and settings.supabase_anon_key and settings.mizan_owner_token:
+        return SupabaseDB(
+            settings.supabase_url,
+            settings.supabase_anon_key,
+            owner_token=settings.mizan_owner_token,
+            use_rpc_mode=True,
+        )
     if settings.supabase_url and settings.supabase_service_key:
         return SupabaseDB(settings.supabase_url, settings.supabase_service_key)
     if dry_run:
-        print("[WARN] SUPABASE_SERVICE_KEY not set — running dry-run without DB persistence.")
+        print("[WARN] Supabase write credentials not set — running dry-run without DB persistence.")
         return None
-    raise RuntimeError("SUPABASE_URL and SUPABASE_SERVICE_KEY must be set for live runs.")
+    raise RuntimeError(
+        "Set SUPABASE_URL + SUPABASE_ANON_KEY + MIZAN_OWNER_TOKEN (or SUPABASE_SERVICE_KEY) for live runs."
+    )
 
 
 def _scan_group(

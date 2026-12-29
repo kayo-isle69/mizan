@@ -50,6 +50,7 @@ class Settings:
     supabase_url: str
     supabase_service_key: str
     supabase_anon_key: str
+    mizan_owner_token: str
     sharlife_api_key: str
     sharlife_stock_api_enabled: bool
     massive_api_key: str
@@ -89,6 +90,7 @@ def load_settings(env_path: Path | None = None) -> Settings:
         supabase_url=env("SUPABASE_URL").rstrip("/"),
         supabase_service_key=env("SUPABASE_SERVICE_KEY"),
         supabase_anon_key=env("SUPABASE_ANON_KEY"),
+        mizan_owner_token=env("MIZAN_OWNER_TOKEN"),
         sharlife_api_key=env("SHARLIFE_API_KEY"),
         sharlife_stock_api_enabled=env("SHARLIFE_STOCK_API_ENABLED", "false").lower() == "true",
         massive_api_key=env("MASSIVE_API_KEY"),
