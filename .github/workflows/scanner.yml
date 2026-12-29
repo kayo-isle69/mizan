@@ -1,0 +1,69 @@
+name: Mizan 24/7 Halal Spot Scanner
+
+on:
+  schedule:
+    # 4H Gold & Crypto scans (2 minutes past every 4H UTC candle close)
+    - cron: "2 0,4,8,12,16,20 * * *"
+    # 1D Stocks scan (21:10 UTC Mon-Fri, after US market close)
+    - cron: "10 21 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Scan mode (all, gold, crypto, stocks, test-alert)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - gold
+          - crypto
+          - stocks
+          - test-alert
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    env:
+      ACCOUNT_BALANCE_USD: ${{ secrets.ACCOUNT_BALANCE_USD }}
+      SHARLIFE_STOCK_API_ENABLED: ${{ secrets.SHARLIFE_STOCK_API_ENABLED }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+      SHARLIFE_API_KEY: ${{ secrets.SHARLIFE_API_KEY }}
+      MASSIVE_API_KEY: ${{ secrets.MASSIVE_API_KEY }}
+      TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+      FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+      EMAIL_TO: ${{ secrets.EMAIL_TO }}
+      GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+      WHATSAPP_PHONE: ${{ secrets.WHATSAPP_PHONE }}
+      WHATSAPP_API_KEY: ${{ secrets.WHATSAPP_API_KEY }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install scanner dependencies
+        run: pip install -r scanner/requirements.txt
+
+      - name: Run Mizan scanner
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "${{ github.event.inputs.mode }}" = "test-alert" ]; then
+              python scanner/main.py --test-alert
+            else
+              python scanner/main.py "${{ github.event.inputs.mode }}"
+            fi
+          elif [ "${{ github.event.schedule }}" = "10 21 * * 1-5" ]; then
+            python scanner/main.py stocks
+          else
+            python scanner/main.py gold
+            python scanner/main.py crypto
+          fi

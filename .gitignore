@@ -1,0 +1,27 @@
+# Secrets & local config — NEVER COMMIT
+env.temp.txt
+.env
+.env.*
+android/local.properties
+*.keystore
+*.jks
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# Android / Gradle
+android/.gradle/
+android/.idea/
+android/build/
+android/app/build/
+android/**/build/
+*.iml
+
+# OS / Editor
+.DS_Store
+Thumbs.db

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Mizan" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">#111216</item>
+        <item name="android:statusBarColor">#111216</item>
+        <item name="android:navigationBarColor">#111216</item>
+        <item name="colorPrimary">#10B981</item>
+        <item name="colorSecondary">#F59E0B</item>
+        <item name="colorSurface">#1A1C23</item>
+        <item name="colorOnSurface">#F5F1E8</item>
+    </style>
+</resources>

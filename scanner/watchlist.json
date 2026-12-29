@@ -1,0 +1,54 @@
+{
+  "gold": [
+    {
+      "symbol": "XAUTUSDT",
+      "label": "GOLD",
+      "sharlife_ticker": "XAUT",
+      "bybit": "XAUTUSDT",
+      "okx": "XAUT-USDT"
+    }
+  ],
+  "crypto": [
+    {
+      "symbol": "BTCUSDT",
+      "label": "BTC",
+      "sharlife_ticker": "BTC",
+      "bybit": "BTCUSDT",
+      "binance": "BTCUSDT",
+      "okx": "BTC-USDT"
+    },
+    {
+      "symbol": "ETHUSDT",
+      "label": "ETH",
+      "sharlife_ticker": "ETH",
+      "bybit": "ETHUSDT",
+      "binance": "ETHUSDT",
+      "okx": "ETH-USDT"
+    },
+    {
+      "symbol": "SOLUSDT",
+      "label": "SOL",
+      "sharlife_ticker": "SOL",
+      "bybit": "SOLUSDT",
+      "binance": "SOLUSDT",
+      "okx": "SOL-USDT"
+    }
+  ],
+  "stocks": [
+    {
+      "symbol": "NVDA",
+      "label": "NVDA",
+      "halal_verified": true
+    },
+    {
+      "symbol": "MSFT",
+      "label": "MSFT",
+      "halal_verified": true
+    },
+    {
+      "symbol": "GOOGL",
+      "label": "GOOGL",
+      "halal_verified": true
+    }
+  ]
+}
