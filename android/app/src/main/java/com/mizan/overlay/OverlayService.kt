@@ -17,19 +17,20 @@ import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -60,12 +61,13 @@ class OverlayService : Service() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val priceFetcher = PriceFetcher()
+    private lateinit var devicePrefs: DevicePrefs
+    private lateinit var priceFetcher: PriceFetcher
     private val supabaseClient = SupabaseClient()
 
     private lateinit var wm: WindowManager
-    private lateinit var listener: SupabaseListener
+    private var listener: SupabaseListener? = null
+    private var receiverRegistered = false
 
     private var rootView: LinearLayout? = null
     private var params: WindowManager.LayoutParams? = null
@@ -86,19 +88,25 @@ class OverlayService : Service() {
     private var cardAckBtn: TextView? = null
 
     private var tickerIndex = 0
+    @Volatile
     private var currentTicker: TickerItem = WatchlistDefaults.items[0]
     private var latestPrice: Double? = null
     private var activeSignal: Signal? = null
     private var isExpanded = false
+    @Volatile
     private var isScreenOn = true
     private var pollJob: Job? = null
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                Intent.ACTION_SCREEN_OFF -> isScreenOn = false
+                Intent.ACTION_SCREEN_OFF -> {
+                    isScreenOn = false
+                    pulseAnim?.pause()
+                }
                 Intent.ACTION_SCREEN_ON -> {
                     isScreenOn = true
+                    pulseAnim?.resume()
                     triggerImmediatePriceRefresh()
                 }
             }
@@ -110,29 +118,44 @@ class OverlayService : Service() {
     override fun onCreate() {
         super.onCreate()
         isRunning = true
+        devicePrefs = DevicePrefs(this)
+        priceFetcher = PriceFetcher { devicePrefs.finnhubApiKey }
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
+
         createNotificationChannels()
         startForegroundCompat()
 
-        registerReceiver(
+        // Guard against OS START_STICKY restart after overlay permission was revoked.
+        if (!Settings.canDrawOverlays(this)) {
+            stopSelf()
+            return
+        }
+
+        ContextCompat.registerReceiver(
+            this,
             screenReceiver,
             IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
             },
+            ContextCompat.RECEIVER_NOT_EXPORTED,
         )
+        receiverRegistered = true
 
         setupOverlayView()
         loadInitialConfigAndLatestSignal()
 
-        listener = SupabaseListener(
-            onSignal = { signal -> onRealtimeSignal(signal) },
-        )
-        listener.start()
+        listener = SupabaseListener(onSignal = { signal -> onRealtimeSignal(signal) }).also {
+            it.start()
+        }
         startPricePolling()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!Settings.canDrawOverlays(this)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
             ACTION_SET_TICKER -> {
                 val sym = intent.getStringExtra(EXTRA_SYMBOL)
@@ -154,16 +177,22 @@ class OverlayService : Service() {
     override fun onDestroy() {
         isRunning = false
         pollJob?.cancel()
-        listener.stop()
+        listener?.stop()
+        listener = null
         pulseAnim?.cancel()
-        try {
-            unregisterReceiver(screenReceiver)
-        } catch (_: Exception) {
+        if (receiverRegistered) {
+            try {
+                unregisterReceiver(screenReceiver)
+            } catch (_: Exception) {
+            }
+            receiverRegistered = false
         }
         rootView?.let {
-            try {
-                wm.removeView(it)
-            } catch (_: Exception) {
+            if (it.isAttachedToWindow) {
+                try {
+                    wm.removeView(it)
+                } catch (_: Exception) {
+                }
             }
         }
         scope.cancel()
@@ -333,7 +362,7 @@ class OverlayService : Service() {
         root.addView(pill)
         root.addView(card)
 
-        // Drag + tap handler on the floating chat head pill
+        // Drag + tap handler on the floating chat head pill with display-bounds clamping
         var initialX = 0
         var initialY = 0
         var initialTouchX = 0f
@@ -355,9 +384,11 @@ class OverlayService : Service() {
                     val dx = (event.rawX - initialTouchX).toInt()
                     val dy = (event.rawY - initialTouchY).toInt()
                     if (abs(dx) > 10 || abs(dy) > 10) moved = true
-                    lp.x = initialX + dx
-                    lp.y = initialY + dy
-                    wm.updateViewLayout(root, lp)
+                    val maxW = (resources.displayMetrics.widthPixels - dp(80)).coerceAtLeast(0)
+                    val maxH = (resources.displayMetrics.heightPixels - dp(80)).coerceAtLeast(0)
+                    lp.x = (initialX + dx).coerceIn(0, maxW)
+                    lp.y = (initialY + dy).coerceIn(0, maxH)
+                    if (root.isAttachedToWindow) wm.updateViewLayout(root, lp)
                     true
                 }
                 MotionEvent.ACTION_UP -> {
@@ -404,15 +435,19 @@ class OverlayService : Service() {
 
     private fun cycleTicker() {
         tickerIndex = (tickerIndex + 1) % WatchlistDefaults.items.size
-        currentTicker = WatchlistDefaults.items[tickerIndex]
+        val next = WatchlistDefaults.items[tickerIndex]
+        currentTicker = next
         latestPrice = null
         updateCollapsedUi()
         updateExpandedCardUi()
         triggerImmediatePriceRefresh()
-        scope.launch(Dispatchers.IO) {
-            try {
-                supabaseClient.updateOverlayConfig(currentTicker)
-            } catch (_: Exception) {
+        val token = devicePrefs.ownerToken
+        if (token.isNotBlank()) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    supabaseClient.updateOverlayConfig(next, token)
+                } catch (_: Exception) {
+                }
             }
         }
     }
@@ -425,9 +460,14 @@ class OverlayService : Service() {
         updateCollapsedUi()
         updateExpandedCardUi()
         if (sig.id > 0) {
+            val token = devicePrefs.ownerToken
+            if (token.isBlank()) {
+                Toast.makeText(this, "Dismissed locally — set Owner Token in App to sync ack", Toast.LENGTH_SHORT).show()
+                return
+            }
             scope.launch(Dispatchers.IO) {
                 try {
-                    supabaseClient.ackSignal(sig.id)
+                    supabaseClient.ackSignal(sig.id, token)
                 } catch (_: Exception) {
                 }
             }
@@ -435,6 +475,11 @@ class OverlayService : Service() {
     }
 
     private fun onRealtimeSignal(signal: Signal) {
+        val current = activeSignal
+        // Never allow a lower-priority Tier 1 forming alert to overwrite an unacknowledged Tier 2 BUY alert.
+        if (current != null && current.tier == 2 && signal.tier == 1) {
+            return
+        }
         activeSignal = signal
         updateCollapsedUi()
         updateExpandedCardUi()
@@ -462,6 +507,7 @@ class OverlayService : Service() {
                     duration = 1100
                     repeatCount = ValueAnimator.INFINITE
                     start()
+                    if (!isScreenOn) pause()
                 }
             }
             sig != null && sig.tier == 1 -> {
@@ -529,7 +575,7 @@ class OverlayService : Service() {
                         currentTicker = WatchlistDefaults.items[idx]
                     }
                 }
-                if (latestUnacked != null) {
+                if (latestUnacked != null && (activeSignal == null || latestUnacked.id > (activeSignal?.id ?: -1L))) {
                     activeSignal = latestUnacked
                 }
                 updateCollapsedUi()
@@ -543,12 +589,15 @@ class OverlayService : Service() {
         pollJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
                 if (isScreenOn) {
-                    val price = priceFetcher.fetchPrice(currentTicker)
+                    val target = currentTicker
+                    val price = priceFetcher.fetchPrice(target)
                     if (price != null) {
                         withContext(Dispatchers.Main) {
-                            latestPrice = price
-                            updateCollapsedUi()
-                            if (isExpanded && activeSignal == null) updateExpandedCardUi()
+                            if (currentTicker.symbol == target.symbol) {
+                                latestPrice = price
+                                updateCollapsedUi()
+                                if (isExpanded && activeSignal == null) updateExpandedCardUi()
+                            }
                         }
                     }
                 }
@@ -559,12 +608,15 @@ class OverlayService : Service() {
 
     private fun triggerImmediatePriceRefresh() {
         scope.launch(Dispatchers.IO) {
-            val price = priceFetcher.fetchPrice(currentTicker)
+            val target = currentTicker
+            val price = priceFetcher.fetchPrice(target)
             if (price != null) {
                 withContext(Dispatchers.Main) {
-                    latestPrice = price
-                    updateCollapsedUi()
-                    if (isExpanded && activeSignal == null) updateExpandedCardUi()
+                    if (currentTicker.symbol == target.symbol) {
+                        latestPrice = price
+                        updateCollapsedUi()
+                        if (isExpanded && activeSignal == null) updateExpandedCardUi()
+                    }
                 }
             }
         }
@@ -649,6 +701,7 @@ class OverlayService : Service() {
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val notifId = NOTIF_ALERT_ID + ((if (signal.id > 0) signal.id else System.currentTimeMillis()) % 1000).toInt()
         val notif = NotificationCompat.Builder(this, CHANNEL_ALERTS)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle("⚡ MIZAN BUY: ${signal.symbol} ($${formatPrice(signal.entryPrice)})")
@@ -658,6 +711,6 @@ class OverlayService : Service() {
             .setAutoCancel(true)
             .setContentIntent(pi)
             .build()
-        getSystemService(NotificationManager::class.java).notify(NOTIF_ALERT_ID, notif)
+        getSystemService(NotificationManager::class.java).notify(notifId, notif)
     }
 }

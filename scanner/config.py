@@ -74,9 +74,16 @@ def load_settings(env_path: Path | None = None) -> Settings:
     # Gmail app passwords often contain spaces when copied from Google Account settings.
     gmail_pw = env("GMAIL_APP_PASSWORD").replace(" ", "")
 
+    balance = float(env("ACCOUNT_BALANCE_USD", "10") or "10")
+    risk = float(env("RISK_PER_TRADE", "0.01") or "0.01")
+    if balance <= 0:
+        raise ValueError(f"ACCOUNT_BALANCE_USD must be > 0 (got {balance})")
+    if not (0 < risk <= 1.0):
+        raise ValueError(f"RISK_PER_TRADE must be in (0, 1] (got {risk})")
+
     return Settings(
-        account_balance_usd=float(env("ACCOUNT_BALANCE_USD", "10") or "10"),
-        risk_per_trade=float(env("RISK_PER_TRADE", "0.01") or "0.01"),
+        account_balance_usd=balance,
+        risk_per_trade=risk,
         retest_window_candles=5,
         shariah_cache_ttl_days=7,
         supabase_url=env("SUPABASE_URL").rstrip("/"),

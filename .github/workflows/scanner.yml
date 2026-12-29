@@ -1,5 +1,12 @@
 name: Mizan 24/7 Halal Spot Scanner
 
+permissions:
+  contents: read
+
+concurrency:
+  group: mizan-scanner
+  cancel-in-progress: false
+
 on:
   schedule:
     # 4H Gold & Crypto scans (2 minutes past every 4H UTC candle close)
@@ -28,7 +35,6 @@ jobs:
       SHARLIFE_STOCK_API_ENABLED: ${{ secrets.SHARLIFE_STOCK_API_ENABLED }}
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
-      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
       SHARLIFE_API_KEY: ${{ secrets.SHARLIFE_API_KEY }}
       MASSIVE_API_KEY: ${{ secrets.MASSIVE_API_KEY }}
       TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
@@ -64,6 +70,8 @@ jobs:
           elif [ "${{ github.event.schedule }}" = "10 21 * * 1-5" ]; then
             python scanner/main.py stocks
           else
-            python scanner/main.py gold
-            python scanner/main.py crypto
+            rc=0
+            python scanner/main.py gold || rc=$?
+            python scanner/main.py crypto || rc=$?
+            exit $rc
           fi

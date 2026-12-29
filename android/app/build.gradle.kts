@@ -28,7 +28,6 @@ android {
 
         buildConfigField("String", "SUPABASE_URL", "\"${prop("SUPABASE_URL")}\"")
         buildConfigField("String", "SUPABASE_ANON_KEY", "\"${prop("SUPABASE_ANON_KEY")}\"")
-        buildConfigField("String", "FINNHUB_API_KEY", "\"${prop("FINNHUB_API_KEY")}\"")
     }
 
     buildTypes {

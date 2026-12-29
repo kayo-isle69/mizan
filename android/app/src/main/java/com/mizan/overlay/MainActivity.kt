@@ -25,6 +25,8 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,6 +39,7 @@ class MainActivity : AppCompatActivity() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val supabaseClient = SupabaseClient()
+    private lateinit var devicePrefs: DevicePrefs
 
     private lateinit var overlayPermStatus: TextView
     private lateinit var toggleOverlayBtn: Button
@@ -49,8 +52,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        devicePrefs = DevicePrefs(this)
         setContentView(buildUi())
         refreshPermissionUi()
+        syncPinnedTickerSelection()
         loadSignals()
     }
 
@@ -82,6 +87,18 @@ class MainActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(20), dp(16), dp(28))
+        }
+
+        // Android 15 (targetSdk 35) edge-to-edge inset safety
+        ViewCompat.setOnApplyWindowInsetsListener(scroll) { _, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            root.setPadding(
+                dp(16) + bars.left,
+                dp(20) + bars.top,
+                dp(16) + bars.right,
+                dp(28) + bars.bottom,
+            )
+            insets
         }
 
         // Title Header
@@ -118,28 +135,32 @@ class MainActivity : AppCompatActivity() {
         controlCard.addView(overlayPermStatus)
 
         val permRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        permRow.addView(styledBtn("Overlay Permission", "#1F2937", "#F5F1E8", 1f) {
+        permRow.addView(styledBtn("Overlay Perm", "#1F2937", "#F5F1E8", 1f) {
             val intent = Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:$packageName"),
             )
             startActivity(intent)
         })
-        permRow.addView(styledBtn("Notifications", "#1F2937", "#F5F1E8", 1f, last = true) {
+        permRow.addView(styledBtn("Alerts Perm", "#1F2937", "#F5F1E8", 1f) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
             } else {
                 Toast.makeText(this, "Notifications already enabled", Toast.LENGTH_SHORT).show()
             }
         })
+        permRow.addView(styledBtn("Device Keys", "#1F2937", "#F59E0B", 1f, last = true) {
+            openDeviceKeysDialog()
+        })
         controlCard.addView(permRow)
 
-        toggleOverlayBtn = styledBtn("Start Floating Chat Head", "#10B981", "#09120E", 0f, last = true).apply {
+        toggleOverlayBtn = styledBtn("Start Floating Chat Head", "#10B981", "#09120E", 0f, last = true) {
+            toggleOverlay()
+        }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(10) }
-            setOnClickListener { toggleOverlay() }
         }
         controlCard.addView(toggleOverlayBtn)
 
@@ -168,10 +189,13 @@ class MainActivity : AppCompatActivity() {
                 putExtra(OverlayService.EXTRA_SYMBOL, chosen.symbol)
             }
             if (OverlayService.isRunning) startService(svc)
-            scope.launch(Dispatchers.IO) {
-                try {
-                    supabaseClient.updateOverlayConfig(chosen)
-                } catch (_: Exception) {
+            val token = devicePrefs.ownerToken
+            if (token.isNotBlank()) {
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        supabaseClient.updateOverlayConfig(chosen, token)
+                    } catch (_: Exception) {
+                    }
                 }
             }
             Toast.makeText(this, "Pinned ${chosen.label}", Toast.LENGTH_SHORT).show()
@@ -251,7 +275,7 @@ class MainActivity : AppCompatActivity() {
         fgHex: String,
         weight: Float,
         last: Boolean = false,
-        onClick: () -> Unit,
+        onClick: () -> Unit = {},
     ): Button = Button(this).apply {
         text = label
         isAllCaps = false
@@ -277,17 +301,66 @@ class MainActivity : AppCompatActivity() {
         val hasNotif = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED
+        val hasOwner = devicePrefs.ownerToken.isNotBlank()
         overlayPermStatus.text =
-            "Overlay: ${if (hasOverlay) "GRANTED" else "REQUIRED"}  •  " +
-            "Notifications: ${if (hasNotif) "GRANTED" else "OPTIONAL"}  •  " +
-            "Status: ${if (OverlayService.isRunning) "RUNNING" else "STOPPED"}"
+            "Overlay: ${if (hasOverlay) "OK" else "REQ"} • " +
+            "Notif: ${if (hasNotif) "OK" else "OPT"} • " +
+            "Owner Key: ${if (hasOwner) "SET" else "NOT SET"} • " +
+            "Head: ${if (OverlayService.isRunning) "ON" else "OFF"}"
         toggleOverlayBtn.text = if (OverlayService.isRunning) "Stop Floating Chat Head" else "Start Floating Chat Head"
+    }
+
+    private fun syncPinnedTickerSelection() {
+        scope.launch(Dispatchers.IO) {
+            val cfg = try {
+                supabaseClient.fetchOverlayConfig()
+            } catch (_: Exception) {
+                null
+            }
+            if (cfg != null) {
+                val idx = WatchlistDefaults.items.indexOfFirst { it.symbol.equals(cfg.symbol, true) }
+                if (idx >= 0) {
+                    withContext(Dispatchers.Main) { tickerSpinner.setSelection(idx) }
+                }
+            }
+        }
+    }
+
+    private fun openDeviceKeysDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val tokenInput = EditText(this).apply {
+            hint = "Mizan Owner Token (from env.temp.txt)"
+            setText(devicePrefs.ownerToken)
+        }
+        val finnhubInput = EditText(this).apply {
+            hint = "Optional: Finnhub API Key (for live stock overlay quotes)"
+            setText(devicePrefs.finnhubApiKey)
+        }
+        box.addView(TextView(this).apply { text = "Owner Token (unlocks trade journal & ack):" })
+        box.addView(tokenInput)
+        box.addView(TextView(this).apply { text = "Finnhub Key (optional, stored on phone only):" })
+        box.addView(finnhubInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("Device Security & Keys")
+            .setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                devicePrefs.ownerToken = tokenInput.text.toString()
+                devicePrefs.finnhubApiKey = finnhubInput.text.toString()
+                refreshPermissionUi()
+                Toast.makeText(this, "Saved on device", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun toggleOverlay() {
         if (OverlayService.isRunning) {
             stopService(Intent(this, OverlayService::class.java))
-            toggleOverlayBtn.postDelayed({ refreshPermissionUi() }, 250)
+            toggleOverlayBtn.text = "Start Floating Chat Head"
             return
         }
         if (!Settings.canDrawOverlays(this)) {
@@ -295,9 +368,8 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             return
         }
-        val intent = Intent(this, OverlayService::class.java)
-        ContextCompat.startForegroundService(this, intent)
-        toggleOverlayBtn.postDelayed({ refreshPermissionUi() }, 350)
+        ContextCompat.startForegroundService(this, Intent(this, OverlayService::class.java))
+        toggleOverlayBtn.text = "Stop Floating Chat Head"
     }
 
     private fun sendTestToOverlay(action: String) {
@@ -440,12 +512,13 @@ class MainActivity : AppCompatActivity() {
                 "#F5F1E8",
                 0f,
                 last = true,
-            ).apply {
+            ) {
+                openLogTradeDialog(sig)
+            }.apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 ).apply { topMargin = dp(8) }
-                setOnClickListener { openLogTradeDialog(sig) }
             }
             card.addView(logBtn)
 
@@ -454,6 +527,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openLogTradeDialog(sig: Signal) {
+        if (devicePrefs.ownerToken.isBlank()) {
+            Toast.makeText(this, "Set your Mizan Owner Token in Device Keys first", Toast.LENGTH_LONG).show()
+            openDeviceKeysDialog()
+            return
+        }
+
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(4))
@@ -495,15 +574,15 @@ class MainActivity : AppCompatActivity() {
                 val actualBuy = buyInput.text.toString().toDoubleOrNull()
                 val actualClose = closeInput.text.toString().toDoubleOrNull()
                 var pnlUsd = pnlInput.text.toString().toDoubleOrNull()
-                // Normalize sign for LOSS if user typed positive loss amount.
                 if (outcome == "LOSS" && pnlUsd != null && pnlUsd > 0) pnlUsd = -pnlUsd
-                val risk = sig.riskUsd ?: 0.10
-                val pnlR = if (pnlUsd != null && risk > 0) pnlUsd / risk else null
+                val risk = sig.riskUsd
+                val pnlR = if (pnlUsd != null && risk != null && risk > 0.0) pnlUsd / risk else null
                 val notes = notesInput.text.toString().trim()
+                val token = devicePrefs.ownerToken
 
                 scope.launch(Dispatchers.IO) {
                     val res = try {
-                        supabaseClient.logTrade(sig.id, outcome, actualBuy, actualClose, pnlUsd, pnlR, notes)
+                        supabaseClient.logTrade(sig.id, outcome, token, actualBuy, actualClose, pnlUsd, pnlR, notes)
                         Result.success(Unit)
                     } catch (e: Exception) {
                         Result.failure(e)

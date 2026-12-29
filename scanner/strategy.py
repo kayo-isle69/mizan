@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 import numpy as np
@@ -14,6 +14,8 @@ from scanner.providers import OHLCV
 def ema(values: np.ndarray, span: int) -> np.ndarray:
     """Standard recursive EMA (equivalent to pandas ewm(span=span, adjust=False).mean())."""
     arr = np.asarray(values, dtype=float)
+    if len(arr) == 0:
+        return arr.copy()
     out = np.empty_like(arr)
     alpha = 2.0 / (span + 1.0)
     out[0] = arr[0]
@@ -76,6 +78,8 @@ def market_filter_ok(daily_ohlcv: OHLCV, label: str) -> tuple[bool, str]:
     close_now = float(daily_ohlcv.close[-1])
     e28_now = float(e28[-1])
     e28_prev = float(e28[-2])
+    if not all(np.isfinite([close_now, e28_now, e28_prev])):
+        return False, f"{label} daily data contains non-finite values"
     ok = close_now > e28_now and e28_now > e28_prev
     slope = "rising" if e28_now > e28_prev else "falling"
     return ok, f"{label} 1D close {close_now:.2f} vs EMA28 {e28_now:.2f} ({slope})"
@@ -89,10 +93,11 @@ class EvaluationResult:
     note: str
 
 
-def _parse_iso(ts: str | None) -> str | None:
+def _parse_dt(ts: str | None) -> datetime | None:
     if not ts:
         return None
-    return datetime.fromisoformat(ts.replace("Z", "+00:00")).isoformat()
+    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def _fmt_price(price: float) -> str:
@@ -121,21 +126,23 @@ def evaluate_asset(
     rsi = wilder_rsi(ohlcv.close, 14)
     atr = wilder_atr(ohlcv.high, ohlcv.low, ohlcv.close, 14)
 
-    # Strictly prior 20 candles (zero lookahead).
     high20 = float(np.max(ohlcv.high[-21:-1]))
     vol20 = float(np.mean(ohlcv.volume[-21:-1]))
 
-    candle_time = ohlcv.times[-1].isoformat()
+    candle_dt = ohlcv.times[-1]
+    candle_time = candle_dt.isoformat()
     o_now = float(ohlcv.open[-1])
-    h_now = float(ohlcv.high[-1])
     l_now = float(ohlcv.low[-1])
     c_now = float(ohlcv.close[-1])
     v_now = float(ohlcv.volume[-1])
 
     e7_now, e14_now, e28_now = float(e7[-1]), float(e14[-1]), float(e28[-1])
     rsi_now, atr_now = float(rsi[-1]), float(atr[-1])
-    vol_ratio = (v_now / vol20) if vol20 > 0 else 0.0
 
+    if not all(np.isfinite([o_now, l_now, c_now, v_now, e7_now, e14_now, e28_now, rsi_now, atr_now, high20, vol20])) or atr_now <= 0:
+        return EvaluationResult(None, None, False, "non-finite indicator or zero ATR; skipped")
+
+    vol_ratio = (v_now / vol20) if vol20 > 0 else 0.0
     rsi_max = 70.0 if asset_type == "stock" else 75.0
     emas_aligned = e7_now > e14_now > e28_now
     price_above_emas = c_now > e7_now and c_now > e14_now and c_now > e28_now
@@ -144,11 +151,17 @@ def evaluate_asset(
 
     # --- Existing setup in 5-candle retest window ---
     if existing_setup is not None:
-        last_seen = _parse_iso(existing_setup.get("last_seen_time"))
-        if last_seen == candle_time:
-            return EvaluationResult(None, None, False, "candle already evaluated")
+        last_seen_dt = _parse_dt(existing_setup.get("last_seen_time"))
+        if last_seen_dt is not None and candle_dt <= last_seen_dt:
+            return EvaluationResult(None, None, False, "candle already evaluated or stale failover bar")
 
-        candles_since = int(existing_setup["candles_since"]) + 1
+        breakout_dt = _parse_dt(existing_setup.get("breakout_time"))
+        elapsed_from_bars = (
+            sum(1 for t in ohlcv.times if t > breakout_dt)
+            if breakout_dt is not None
+            else int(existing_setup["candles_since"]) + 1
+        )
+        candles_since = max(int(existing_setup["candles_since"]) + 1, elapsed_from_bars)
         breakout_level = float(existing_setup["breakout_level"])
         retested = bool(existing_setup.get("retested", False))
         retest_low = (
@@ -156,7 +169,11 @@ def evaluate_asset(
             if existing_setup.get("retest_low") is not None
             else None
         )
-        retest_candle_time = _parse_iso(existing_setup.get("retest_candle_time"))
+        retest_candle_dt = _parse_dt(existing_setup.get("retest_candle_time"))
+
+        # Expire immediately if missed runs pushed us strictly past the 5-candle window.
+        if candles_since > retest_window:
+            return EvaluationResult(None, None, True, f"setup expired ({candles_since} bars elapsed)")
 
         # Early invalidation: broken structure below EMA 28.
         if c_now < e28_now:
@@ -167,15 +184,15 @@ def evaluate_asset(
                 f"setup invalidated: close {_fmt_price(c_now)} < EMA28 {_fmt_price(e28_now)}",
             )
 
-        # Step A: Low-volume pullback touch into breakout level or EMA 7-14 zone.
+        # Step A: Low-volume pullback touch into breakout level or EMA 7-14 zone (must have > 0 vol).
         pullback_zone = max(breakout_level, e7_now)
-        touched_pullback_low_vol = l_now <= pullback_zone and v_now < vol20
+        touched_pullback_low_vol = l_now <= pullback_zone and 0.0 < v_now < vol20
         newly_retested_this_candle = False
         if touched_pullback_low_vol:
             retest_low = l_now if retest_low is None else min(retest_low, l_now)
             if not retested:
                 retested = True
-                retest_candle_time = candle_time
+                retest_candle_dt = candle_dt
                 newly_retested_this_candle = True
 
         # Step B: Strict 2-step confirmation must occur on a LATER candle than the retest touch.
@@ -183,7 +200,8 @@ def evaluate_asset(
         if (
             retested
             and not newly_retested_this_candle
-            and retest_candle_time != candle_time
+            and retest_candle_dt is not None
+            and candle_dt > retest_candle_dt
             and retest_low is not None
             and bullish_reclaim
             and emas_aligned
@@ -196,13 +214,12 @@ def evaluate_asset(
             if risk <= 0:
                 return EvaluationResult(None, None, True, "invalid risk <= 0; cleared setup")
             if risk > 2.0 * atr_now:
-                # Chase filter: do not chase overextended entries; keep tracking or expire at limit.
                 if candles_since >= retest_window:
                     return EvaluationResult(None, None, True, "expired after chase filter rejection")
                 updated = {
                     **existing_setup,
                     "retest_low": retest_low,
-                    "retest_candle_time": retest_candle_time,
+                    "retest_candle_time": retest_candle_dt.isoformat(),
                     "candles_since": candles_since,
                     "retested": retested,
                     "last_seen_time": candle_time,
@@ -254,7 +271,7 @@ def evaluate_asset(
             "breakout_level": breakout_level,
             "breakout_time": existing_setup["breakout_time"],
             "retest_low": retest_low,
-            "retest_candle_time": retest_candle_time,
+            "retest_candle_time": retest_candle_dt.isoformat() if retest_candle_dt else None,
             "candles_since": candles_since,
             "retested": retested,
             "last_seen_time": candle_time,

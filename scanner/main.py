@@ -52,6 +52,11 @@ def _scan_group(
         compliant, shariah_status = check_halal(asset, group_name, settings, db=None if dry_run else db)
         if not compliant:
             print(f"[HALAL BLOCK] {symbol}: {shariah_status}")
+            if not dry_run and db is not None:
+                try:
+                    db.delete_active_setup(symbol)
+                except Exception:
+                    pass
             continue
 
         if group_name == "stock":
@@ -88,16 +93,17 @@ def _scan_group(
         print(f"[{symbol}] ({provider}, halal={shariah_status}) -> {res.note}")
 
         if not dry_run and db is not None:
-            if res.delete_setup:
-                db.delete_active_setup(symbol)
-            elif res.next_setup is not None:
-                db.upsert_active_setup(res.next_setup)
-
+            # Persist signal BEFORE clearing setup so a transient DB error never drops a Tier 2 trigger.
             if res.signal is not None:
                 saved = db.insert_signal(res.signal)
                 delivery = dispatch_alerts(settings, saved)
                 print(f"  -> Signal #{saved.get('id')} Tier {saved['tier']} dispatched: {delivery}")
                 signals_emitted += 1
+
+            if res.delete_setup:
+                db.delete_active_setup(symbol)
+            elif res.next_setup is not None:
+                db.upsert_active_setup(res.next_setup)
         elif res.signal is not None:
             print(f"  -> [DRY-RUN] Would emit Tier {res.signal['tier']}: {res.signal['reason_summary']}")
             signals_emitted += 1
@@ -155,25 +161,39 @@ def main(argv: list[str] | None = None) -> int:
     db = _make_db(settings, dry_run=args.dry_run)
 
     total_signals = 0
+    errors: list[str] = []
+
     if args.mode in ("gold", "all") and watchlist["gold"]:
-        gold_anchor = watchlist["gold"][0]
-        daily_gold, _ = fetch_crypto_with_failover(gold_anchor, interval="1d")
-        ok, detail = market_filter_ok(daily_gold, "XAUT")
-        total_signals += _scan_group("gold", watchlist["gold"], ok, detail, settings, db, args.dry_run)
+        try:
+            gold_anchor = watchlist["gold"][0]
+            daily_gold, _ = fetch_crypto_with_failover(gold_anchor, interval="1d")
+            ok, detail = market_filter_ok(daily_gold, "XAUT")
+            total_signals += _scan_group("gold", watchlist["gold"], ok, detail, settings, db, args.dry_run)
+        except Exception as exc:
+            print(f"[GROUP ERROR] gold: {exc}")
+            errors.append(f"gold: {exc}")
 
     if args.mode in ("crypto", "all") and watchlist["crypto"]:
-        btc_anchor = next((a for a in watchlist["crypto"] if a["symbol"] == "BTCUSDT"), watchlist["crypto"][0])
-        daily_btc, _ = fetch_crypto_with_failover(btc_anchor, interval="1d")
-        ok, detail = market_filter_ok(daily_btc, "BTC")
-        total_signals += _scan_group("crypto", watchlist["crypto"], ok, detail, settings, db, args.dry_run)
+        try:
+            btc_anchor = next((a for a in watchlist["crypto"] if a["symbol"] == "BTCUSDT"), watchlist["crypto"][0])
+            daily_btc, _ = fetch_crypto_with_failover(btc_anchor, interval="1d")
+            ok, detail = market_filter_ok(daily_btc, "BTC")
+            total_signals += _scan_group("crypto", watchlist["crypto"], ok, detail, settings, db, args.dry_run)
+        except Exception as exc:
+            print(f"[GROUP ERROR] crypto: {exc}")
+            errors.append(f"crypto: {exc}")
 
     if args.mode in ("stocks", "all") and watchlist["stocks"]:
-        daily_spy, _ = fetch_stock_with_failover("SPY", settings.massive_api_key, settings.twelvedata_api_key)
-        ok, detail = market_filter_ok(daily_spy, "SPY")
-        total_signals += _scan_group("stock", watchlist["stocks"], ok, detail, settings, db, args.dry_run)
+        try:
+            daily_spy, _ = fetch_stock_with_failover("SPY", settings.massive_api_key, settings.twelvedata_api_key)
+            ok, detail = market_filter_ok(daily_spy, "SPY")
+            total_signals += _scan_group("stock", watchlist["stocks"], ok, detail, settings, db, args.dry_run)
+        except Exception as exc:
+            print(f"[GROUP ERROR] stocks: {exc}")
+            errors.append(f"stocks: {exc}")
 
-    print(f"\n=== Mizan scan complete ({args.mode}) | Signals emitted: {total_signals} ===")
-    return 0
+    print(f"\n=== Mizan scan complete ({args.mode}) | Signals emitted: {total_signals} | Group errors: {len(errors)} ===")
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":

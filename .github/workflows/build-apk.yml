@@ -1,5 +1,8 @@
 name: Build Mizan Android APK
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
@@ -26,20 +29,11 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Inject BuildConfig properties
+      - name: Build Debug APK
+        working-directory: android
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
-          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
-        run: |
-          cat > android/local.properties <<EOF
-          SUPABASE_URL=${SUPABASE_URL}
-          SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}
-          FINNHUB_API_KEY=${FINNHUB_API_KEY}
-          EOF
-
-      - name: Build Debug APK
-        working-directory: android
         run: gradle assembleDebug --no-daemon
 
       - name: Upload Mizan APK Artifact

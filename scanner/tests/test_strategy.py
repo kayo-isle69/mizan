@@ -283,3 +283,49 @@ def test_wilder_indicators_valid_bounds() -> None:
     atr = wilder_atr(df.high, df.low, df.close, 14)
     assert 0.0 <= rsi[-1] <= 100.0
     assert atr[-1] > 0.0
+
+
+def test_stale_failover_candle_and_nan_guards() -> None:
+    base = _make_realistic_consolidation(50)
+    future_ts = (base.times[-1] + timedelta(hours=4)).isoformat()
+    setup = {
+        "symbol": "XAUTUSDT",
+        "asset_type": "gold",
+        "breakout_level": 100.0,
+        "breakout_time": base.times[-2].isoformat(),
+        "retest_low": None,
+        "retest_candle_time": None,
+        "candles_since": 1,
+        "retested": False,
+        "last_seen_time": future_ts,
+    }
+    res_stale = evaluate_asset(
+        symbol="XAUTUSDT",
+        asset_type="gold",
+        ohlcv=base,
+        existing_setup=setup,
+        account_balance_usd=10.0,
+        risk_per_trade=0.01,
+        market_detail="XAUT 1D bullish",
+        shariah_status="shariah",
+        provider_used="okx",
+    )
+    assert res_stale.signal is None
+    assert res_stale.next_setup is None
+    assert "stale" in res_stale.note
+
+    # NaN close must safely skip without emitting corrupt signal
+    nan_df = _append_bar(base, o=100.0, h=101.0, l=99.0, c=float("nan"), v=1000.0)
+    res_nan = evaluate_asset(
+        symbol="XAUTUSDT",
+        asset_type="gold",
+        ohlcv=nan_df,
+        existing_setup=None,
+        account_balance_usd=10.0,
+        risk_per_trade=0.01,
+        market_detail="XAUT 1D bullish",
+        shariah_status="shariah",
+        provider_used="bybit",
+    )
+    assert res_nan.signal is None
+    assert "non-finite" in res_nan.note

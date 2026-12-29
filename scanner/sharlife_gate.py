@@ -28,14 +28,18 @@ def _fetch_sharlife_json(url: str, params: dict[str, str], api_key: str) -> dict
     headers = {"x-api-key": api_key, "User-Agent": "mizan-scanner/1.0"}
     for attempt in range(2):
         _pace_sharlife()
-        resp = requests.get(url, params=params, headers=headers, timeout=15)
+        try:
+            resp = requests.get(url, params=params, headers=headers, timeout=15)
+        except requests.RequestException as exc:
+            raise RuntimeError(f"sharlife request failed ({type(exc).__name__})") from None
         _last_sharlife_call = time.monotonic()
         if resp.status_code == 429 and attempt == 0:
             time.sleep(3.0)
             continue
-        resp.raise_for_status()
+        if not resp.ok:
+            raise RuntimeError(f"sharlife HTTP {resp.status_code}")
         return resp.json()
-    raise RuntimeError("Sharlife API rate-limited after retry")
+    raise RuntimeError("sharlife rate-limited after retry")
 
 
 def _check_cache(
@@ -47,14 +51,25 @@ def _check_cache(
         return None
     try:
         row = db.get_shariah_cache(cache_key)
+        if not row:
+            return None
+        checked_at = datetime.fromisoformat(str(row["checked_at"]).replace("Z", "+00:00"))
+        if checked_at.tzinfo is None:
+            checked_at = checked_at.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - checked_at < timedelta(days=ttl_days):
+            return bool(row["compliant"]), f"{row['status']} (cached)"
     except Exception:
         return None
-    if not row:
-        return None
-    checked_at = datetime.fromisoformat(row["checked_at"].replace("Z", "+00:00"))
-    if datetime.now(timezone.utc) - checked_at < timedelta(days=ttl_days):
-        return bool(row["compliant"]), f"{row['status']} (cached)"
     return None
+
+
+def _write_cache_safe(db: SupabaseDB | None, cache_key: str, compliant: bool, status: str) -> None:
+    if db is None:
+        return
+    try:
+        db.upsert_shariah_cache(cache_key, compliant, status)
+    except Exception as exc:
+        print(f"[WARN] Could not cache Shariah verdict for {cache_key}: {exc}")
 
 
 def check_halal(
@@ -87,8 +102,7 @@ def check_halal(
             data = payload.get("data") or {}
             status = str(data.get("shariah_status") or data.get("status") or "unknown").lower()
             compliant = payload.get("success") is True and status in {"passed", "shariah", "compliant"}
-            if db is not None:
-                db.upsert_shariah_cache(cache_key, compliant, status)
+            _write_cache_safe(db, cache_key, compliant, status)
             return compliant, status
         except Exception as exc:
             return False, f"blocked_sharlife_error:{exc}"
@@ -113,10 +127,8 @@ def check_halal(
         )
         data = payload.get("data") or {}
         status = str(data.get("shariah_status") or "unknown").lower()
-        # Strict: "grey" (e.g. PAXG) and "non_shariah" are rejected.
         compliant = payload.get("success") is True and status == "shariah"
-        if db is not None:
-            db.upsert_shariah_cache(cache_key, compliant, status)
+        _write_cache_safe(db, cache_key, compliant, status)
         return compliant, status
     except Exception as exc:
         return False, f"blocked_sharlife_error:{exc}"

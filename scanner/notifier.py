@@ -59,11 +59,14 @@ def send_telegram(settings: Settings, signal: dict[str, Any], is_test: bool = Fa
             f"📊 <b>RSI:</b> {signal['rsi14']} | <b>ATR:</b> {_fmt(signal['atr14'])} | <b>Vol:</b> {signal['volume_ratio']}x | <b>Feed:</b> {html.escape(str(signal['provider_used']))}",
         ]
     )
-    resp = requests.post(
-        f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage",
-        json={"chat_id": settings.telegram_chat_id, "text": body, "parse_mode": "HTML"},
-        timeout=15,
-    )
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage",
+            json={"chat_id": settings.telegram_chat_id, "text": body, "parse_mode": "HTML"},
+            timeout=15,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Telegram request failed ({type(exc).__name__})") from None
     if not resp.ok:
         try:
             desc = resp.json().get("description", "bad request")
@@ -83,16 +86,19 @@ def send_ntfy(settings: Settings, signal: dict[str, Any], is_test: bool = False)
         if tier == 2
         else f"{prefix}MIZAN BREAKOUT: {signal['symbol']}"
     )
-    resp = requests.post(
-        f"https://ntfy.sh/{urllib.parse.quote(settings.ntfy_topic, safe='')}",
-        data=format_plain_message(signal, is_test=is_test).encode("utf-8"),
-        headers={
-            "Title": title,
-            "Priority": "urgent" if tier == 2 else "default",
-            "Tags": "zap,chart_with_upwards_trend" if tier == 2 else "eyes,chart_with_upwards_trend",
-        },
-        timeout=15,
-    )
+    try:
+        resp = requests.post(
+            f"https://ntfy.sh/{urllib.parse.quote(settings.ntfy_topic, safe='')}",
+            data=format_plain_message(signal, is_test=is_test).encode("utf-8"),
+            headers={
+                "Title": title,
+                "Priority": "urgent" if tier == 2 else "default",
+                "Tags": "zap,chart_with_upwards_trend" if tier == 2 else "eyes,chart_with_upwards_trend",
+            },
+            timeout=15,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(f"ntfy request failed ({type(exc).__name__})") from None
     if not resp.ok:
         raise RuntimeError(f"ntfy HTTP {resp.status_code}")
     return "sent"
@@ -123,16 +129,18 @@ def send_whatsapp(settings: Settings, signal: dict[str, Any], is_test: bool = Fa
         return "skipped (tier 1)"
     if not (settings.whatsapp_phone and settings.whatsapp_api_key):
         return "skipped (not configured)"
-    text = urllib.parse.quote_plus(format_plain_message(signal, is_test=is_test))
-    resp = requests.get(
-        "https://api.callmebot.com/whatsapp.php",
-        params={
-            "phone": settings.whatsapp_phone,
-            "text": text,
-            "apikey": settings.whatsapp_api_key,
-        },
-        timeout=15,
-    )
+    try:
+        resp = requests.get(
+            "https://api.callmebot.com/whatsapp.php",
+            params={
+                "phone": settings.whatsapp_phone,
+                "text": format_plain_message(signal, is_test=is_test),
+                "apikey": settings.whatsapp_api_key,
+            },
+            timeout=15,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(f"WhatsApp request failed ({type(exc).__name__})") from None
     if not resp.ok:
         raise RuntimeError(f"WhatsApp HTTP {resp.status_code}")
     return "sent"

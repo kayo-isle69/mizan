@@ -13,6 +13,7 @@ import requests
 
 USER_AGENT = "mizan-scanner/1.0"
 MIN_CANDLES = 35
+CLOCK_SKEW_BUFFER_MS = 5_000
 NY_TZ = ZoneInfo("America/New_York")
 
 _last_massive_call: float = 0.0
@@ -31,9 +32,28 @@ class OHLCV:
         return len(self.times)
 
 
+def _safe_get_json(
+    provider: str,
+    url: str,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: int = 15,
+) -> Any:
+    """Executes GET without ever leaking URLs or header secrets into exception messages."""
+    req_headers = {"User-Agent": USER_AGENT, **(headers or {})}
+    try:
+        resp = requests.get(url, params=params, headers=req_headers, timeout=timeout)
+    except requests.RequestException as exc:
+        raise RuntimeError(f"{provider} request failed ({type(exc).__name__})") from None
+    if not resp.ok:
+        raise RuntimeError(f"{provider} HTTP {resp.status_code}")
+    try:
+        return resp.json()
+    except ValueError:
+        raise RuntimeError(f"{provider} returned non-JSON response") from None
+
+
 def _to_ohlcv(rows: list[tuple[datetime, float, float, float, float, float]]) -> OHLCV:
-    rows = sorted(rows, key=lambda r: r[0])
-    # Deduplicate by timestamp keeping the latest record.
     dedup: dict[datetime, tuple[datetime, float, float, float, float, float]] = {}
     for row in rows:
         dedup[row[0]] = row
@@ -62,22 +82,19 @@ def fetch_bybit(symbol: str, interval: str, limit: int = 120) -> OHLCV:
     """interval: '4h' or '1d'."""
     bybit_iv = "240" if interval == "4h" else "D"
     bar_ms = 4 * 3600 * 1000 if interval == "4h" else 24 * 3600 * 1000
-    resp = requests.get(
+    data = _safe_get_json(
+        "bybit",
         "https://api.bybit.com/v5/market/kline",
         params={"category": "spot", "symbol": symbol, "interval": bybit_iv, "limit": limit},
-        headers={"User-Agent": USER_AGENT},
-        timeout=15,
     )
-    resp.raise_for_status()
-    data = resp.json()
     if data.get("retCode") != 0:
-        raise RuntimeError(f"Bybit error: {data.get('retMsg')}")
+        raise RuntimeError(f"bybit retCode={data.get('retCode')}")
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     rows = []
     for item in data["result"]["list"]:
         open_ms = int(item[0])
-        if open_ms + bar_ms > now_ms:
-            continue  # Drop in-progress candle
+        if open_ms + bar_ms + CLOCK_SKEW_BUFFER_MS > now_ms:
+            continue  # Drop in-progress or boundary-skew candle
         rows.append(
             (
                 datetime.fromtimestamp(open_ms / 1000, tz=timezone.utc),
@@ -93,19 +110,17 @@ def fetch_bybit(symbol: str, interval: str, limit: int = 120) -> OHLCV:
 
 def fetch_binance(symbol: str, interval: str, limit: int = 120) -> OHLCV:
     """interval: '4h' or '1d'."""
-    resp = requests.get(
+    data = _safe_get_json(
+        "binance",
         "https://api.binance.com/api/v3/klines",
         params={"symbol": symbol, "interval": interval, "limit": limit},
-        headers={"User-Agent": USER_AGENT},
-        timeout=15,
     )
-    resp.raise_for_status()
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     rows = []
-    for item in resp.json():
+    for item in data:
         open_ms = int(item[0])
         close_ms = int(item[6])
-        if close_ms > now_ms:
+        if close_ms + CLOCK_SKEW_BUFFER_MS > now_ms:
             continue  # Drop in-progress candle
         rows.append(
             (
@@ -123,20 +138,18 @@ def fetch_binance(symbol: str, interval: str, limit: int = 120) -> OHLCV:
 def fetch_okx(inst_id: str, interval: str, limit: int = 120) -> OHLCV:
     """interval: '4h' or '1d'."""
     okx_bar = "4H" if interval == "4h" else "1Dutc"
-    resp = requests.get(
+    data = _safe_get_json(
+        "okx",
         "https://www.okx.com/api/v5/market/candles",
         params={"instId": inst_id, "bar": okx_bar, "limit": limit},
-        headers={"User-Agent": USER_AGENT},
-        timeout=15,
     )
-    resp.raise_for_status()
-    data = resp.json()
     if data.get("code") != "0":
-        raise RuntimeError(f"OKX error: {data.get('msg')}")
+        raise RuntimeError(f"okx code={data.get('code')}")
     rows = []
     for item in data["data"]:
-        if len(item) > 8 and str(item[8]) != "1":
-            continue  # OKX confirm == "1" guarantees closed candle
+        # Fail-closed: require explicit confirm == "1" for closed candle guarantee.
+        if len(item) <= 8 or str(item[8]) != "1":
+            continue
         open_ms = int(item[0])
         rows.append(
             (
@@ -180,22 +193,19 @@ def fetch_massive_daily(ticker: str, api_key: str) -> OHLCV:
     global _last_massive_call
     if not api_key:
         raise RuntimeError("MASSIVE_API_KEY not configured")
-    # Respect Massive free-tier 5 req/min limit (13s spacing between consecutive calls).
     elapsed = time.monotonic() - _last_massive_call
     if _last_massive_call > 0 and elapsed < 13.0:
         time.sleep(13.0 - elapsed)
 
     end_date = datetime.now(NY_TZ).date()
     start_date = end_date - timedelta(days=180)
-    resp = requests.get(
+    data = _safe_get_json(
+        "massive",
         f"https://api.massive.com/v2/aggs/ticker/{ticker}/range/1/day/{start_date}/{end_date}",
-        params={"adjusted": "true", "sort": "asc", "limit": 200, "apiKey": api_key},
-        headers={"User-Agent": USER_AGENT},
-        timeout=15,
+        params={"adjusted": "true", "sort": "asc", "limit": 200},
+        headers={"Authorization": f"Bearer {api_key}"},
     )
     _last_massive_call = time.monotonic()
-    resp.raise_for_status()
-    data = resp.json()
     results = data.get("results") or []
     rows = []
     for item in results:
@@ -219,16 +229,14 @@ def fetch_massive_daily(ticker: str, api_key: str) -> OHLCV:
 def fetch_twelvedata_daily(ticker: str, api_key: str) -> OHLCV:
     if not api_key:
         raise RuntimeError("TWELVEDATA_API_KEY not configured")
-    resp = requests.get(
+    data = _safe_get_json(
+        "twelvedata",
         "https://api.twelvedata.com/time_series",
-        params={"symbol": ticker, "interval": "1day", "outputsize": 120, "apikey": api_key},
-        headers={"User-Agent": USER_AGENT},
-        timeout=15,
+        params={"symbol": ticker, "interval": "1day", "outputsize": 120},
+        headers={"Authorization": f"apikey {api_key}"},
     )
-    resp.raise_for_status()
-    data = resp.json()
     if data.get("status") == "error" or "values" not in data:
-        raise RuntimeError(f"TwelveData error: {data.get('message', 'unknown')}")
+        raise RuntimeError(f"twelvedata error: {data.get('message', 'unknown')}")
     rows = []
     for item in data["values"]:
         bar_day = date.fromisoformat(item["datetime"][:10])
@@ -249,17 +257,15 @@ def fetch_twelvedata_daily(ticker: str, api_key: str) -> OHLCV:
 
 def fetch_yahoo_daily(ticker: str) -> OHLCV:
     # shortcut: uses Yahoo public v8 chart endpoint directly to avoid pandas/lxml build bloat; upgrade to yfinance if Yahoo adds crumb auth.
-    resp = requests.get(
+    payload = _safe_get_json(
+        "yahoo",
         f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}",
         params={"range": "6mo", "interval": "1d"},
         headers={"User-Agent": "Mozilla/5.0"},
-        timeout=15,
     )
-    resp.raise_for_status()
-    payload = resp.json()
     result = (payload.get("chart", {}).get("result") or [None])[0]
     if not result:
-        raise RuntimeError(f"Yahoo returned empty chart for {ticker}")
+        raise RuntimeError(f"yahoo returned empty chart for {ticker}")
     timestamps = result.get("timestamp") or []
     quote = (result.get("indicators", {}).get("quote") or [{}])[0]
     opens = quote.get("open") or []
@@ -335,14 +341,14 @@ def is_within_earnings_window(
 
     if finnhub_key:
         try:
-            resp = requests.get(
+            data = _safe_get_json(
+                "finnhub",
                 "https://finnhub.io/api/v1/calendar/earnings",
-                params={"symbol": ticker, "from": from_d, "to": to_d, "token": finnhub_key},
-                headers={"User-Agent": USER_AGENT},
+                params={"symbol": ticker, "from": from_d, "to": to_d},
+                headers={"X-Finnhub-Token": finnhub_key},
                 timeout=12,
             )
-            resp.raise_for_status()
-            events = resp.json().get("earningsCalendar") or []
+            events = data.get("earningsCalendar") or []
             for ev in events:
                 if (ev.get("symbol") or "").upper() != ticker.upper():
                     continue
@@ -355,6 +361,8 @@ def is_within_earnings_window(
                     return True, f"earnings on {ev_date} ({td} trading days away)"
             return False, "no earnings within 5 trading days (finnhub)"
         except Exception as exc:
-            return False, f"earnings check skipped (finnhub error: {exc})"
+            print(f"[WARN] Earnings check unavailable for {ticker}: {exc}")
+            return False, f"earnings check warning: {exc}"
 
+    print(f"[WARN] Earnings check skipped for {ticker}: FINNHUB_API_KEY not set")
     return False, "earnings check skipped (no FINNHUB_API_KEY)"
