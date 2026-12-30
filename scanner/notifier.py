@@ -160,3 +160,99 @@ def dispatch_alerts(settings: Settings, signal: dict[str, Any], is_test: bool = 
         except Exception as exc:
             results[name] = f"error: {exc}"
     return results
+
+
+def _format_price_trigger_plain(trigger: dict[str, Any], current_price: float) -> str:
+    direction = str(trigger.get("direction", "TOUCH")).upper()
+    verb = {"UP": "rose to/above", "DOWN": "dropped to/below", "TOUCH": "touched"}.get(direction, "reached")
+    label = trigger.get("label") or trigger.get("symbol")
+    note = str(trigger.get("note") or "").strip()
+    lines = [
+        f"🔔 MIZAN PRICE ALERT: {label} ({trigger['symbol']})",
+        f"Condition: {direction} — price {verb} ${_fmt(trigger['target_price'])}",
+        f"Live Price: ${_fmt(current_price)} | Type: {trigger.get('asset_type', 'stock').upper()}",
+    ]
+    if note:
+        lines.append(f"Note: {note}")
+    return "\n".join(lines)
+
+
+def dispatch_price_trigger_alerts(
+    settings: Settings,
+    trigger: dict[str, Any],
+    current_price: float,
+    skip_channels: set[str] | None = None,
+) -> dict[str, str]:
+    """Dispatches a crossed user price trigger to configured Telegram, ntfy, and Gmail channels."""
+    results: dict[str, str] = {}
+    already_sent = skip_channels or set()
+    plain = _format_price_trigger_plain(trigger, current_price)
+    label = str(trigger.get("label") or trigger["symbol"])
+    direction = str(trigger.get("direction", "TOUCH")).upper()
+    target_str = _fmt(trigger["target_price"])
+    current_str = _fmt(current_price)
+
+    if "telegram" in already_sent:
+        results["telegram"] = "already_sent"
+    elif settings.telegram_bot_token and settings.telegram_chat_id:
+        try:
+            note = str(trigger.get("note") or "").strip()
+            lines = [
+                f"🔔 <b>MIZAN PRICE ALERT — {html.escape(label)}</b> (<code>{html.escape(str(trigger['symbol']))}</code>)",
+                f"🎯 <b>Trigger:</b> {html.escape(direction)} <code>${target_str}</code>",
+                f"💵 <b>Live Price:</b> <code>${current_str}</code>",
+            ]
+            if note:
+                lines.append(f"📝 <b>Note:</b> {html.escape(note)}")
+            resp = requests.post(
+                f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage",
+                json={"chat_id": settings.telegram_chat_id, "text": "\n".join(lines), "parse_mode": "HTML"},
+                timeout=15,
+            )
+            results["telegram"] = "sent" if resp.ok else f"error: HTTP {resp.status_code}"
+        except Exception as exc:
+            results["telegram"] = f"error: {type(exc).__name__}"
+    else:
+        results["telegram"] = "skipped (not configured)"
+
+    if "ntfy" in already_sent:
+        results["ntfy"] = "already_sent"
+    elif settings.ntfy_topic:
+        try:
+            resp = requests.post(
+                f"https://ntfy.sh/{urllib.parse.quote(settings.ntfy_topic, safe='')}",
+                data=plain.encode("utf-8"),
+                headers={
+                    "Title": f"MIZAN ALERT: {label} {direction} ${target_str}",
+                    "Priority": "high",
+                    "Tags": "bell,chart_with_upwards_trend",
+                },
+                timeout=15,
+            )
+            results["ntfy"] = "sent" if resp.ok else f"error: HTTP {resp.status_code}"
+        except Exception as exc:
+            results["ntfy"] = f"error: {type(exc).__name__}"
+    else:
+        results["ntfy"] = "skipped (not configured)"
+
+    if "email" in already_sent:
+        results["email"] = "already_sent"
+    elif settings.email_from and settings.email_to and settings.gmail_app_password:
+        try:
+            msg = EmailMessage()
+            msg["From"] = settings.email_from
+            msg["To"] = settings.email_to
+            msg["Subject"] = f"Mizan Price Alert: {label} {direction} ${target_str} (now ${current_str})"
+            msg.set_content(plain)
+            with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as smtp:
+                smtp.ehlo()
+                smtp.starttls()
+                smtp.login(settings.email_from, settings.gmail_app_password)
+                smtp.send_message(msg)
+            results["email"] = "sent"
+        except Exception as exc:
+            results["email"] = f"error: {type(exc).__name__}"
+    else:
+        results["email"] = "skipped (not configured)"
+
+    return results

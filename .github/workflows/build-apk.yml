@@ -29,12 +29,12 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Build Debug APK
+      - name: Run Unit Tests & Build Debug APK
         working-directory: android
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
-        run: gradle assembleDebug --no-daemon
+        run: gradle testDebugUnitTest assembleDebug --no-daemon
 
       - name: Upload Mizan APK Artifact
         uses: actions/upload-artifact@v4

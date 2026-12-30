@@ -14,6 +14,7 @@ if __package__ in (None, ""):
 from scanner.config import Settings, load_settings, load_watchlist
 from scanner.db import SupabaseDB
 from scanner.notifier import dispatch_alerts
+from scanner.price_triggers import evaluate_price_triggers
 from scanner.providers import (
     fetch_crypto_with_failover,
     fetch_stock_with_failover,
@@ -155,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
         "mode",
         nargs="?",
         default="all",
-        choices=["gold", "crypto", "stocks", "all"],
+        choices=["gold", "crypto", "stocks", "triggers", "all"],
         help="Asset group to scan",
     )
     parser.add_argument("--dry-run", action="store_true", help="Scan live markets without DB writes or alerts")
@@ -200,6 +201,16 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"[GROUP ERROR] stocks: {exc}")
             errors.append(f"stocks: {exc}")
+
+    # Always evaluate user multi-asset price triggers when DB is configured.
+    if db is not None:
+        try:
+            fired_triggers = evaluate_price_triggers(settings, db, dry_run=args.dry_run)
+            if fired_triggers:
+                print(f"[PRICE TRIGGERS] Fired {fired_triggers} user price alert(s).")
+        except Exception as exc:
+            print(f"[GROUP ERROR] triggers: {exc}")
+            errors.append(f"triggers: {exc}")
 
     print(f"\n=== Mizan scan complete ({args.mode}) | Signals emitted: {total_signals} | Group errors: {len(errors)} ===")
     return 1 if errors else 0

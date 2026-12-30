@@ -1,5 +1,6 @@
 package com.mizan.overlay
 
+import android.net.Uri
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -33,9 +34,21 @@ class SupabaseClient(
         }
     }
 
+    fun fetchActiveSetup(symbol: String): ActiveSetup? {
+        if (!isConfigured) return null
+        val enc = Uri.encode(symbol.uppercase())
+        val req = baseRequest("mizan_active_setups?symbol=eq.$enc&limit=1").get().build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val arr = JSONArray(resp.body?.string() ?: "[]")
+            if (arr.length() == 0) return null
+            return ActiveSetup.fromJson(arr.getJSONObject(0))
+        }
+    }
+
     fun ackSignal(signalId: Long, ownerToken: String) {
         if (!isConfigured || signalId <= 0) return
-        if (ownerToken.isBlank()) throw IllegalStateException("Set your Mizan Owner Token in Device Keys first")
+        if (ownerToken.isBlank()) throw IllegalStateException("Set your Mizan Owner Token in Settings -> Device Keys first")
         val body = JSONObject()
             .put("p_signal_id", signalId)
             .put("p_owner_token", ownerToken)
@@ -58,7 +71,7 @@ class SupabaseClient(
         notes: String?,
     ) {
         if (!isConfigured || signalId <= 0) return
-        if (ownerToken.isBlank()) throw IllegalStateException("Set your Mizan Owner Token in Device Keys first")
+        if (ownerToken.isBlank()) throw IllegalStateException("Set your Mizan Owner Token in Settings -> Device Keys first")
         val payload = JSONObject()
             .put("p_signal_id", signalId)
             .put("p_outcome", outcome)
@@ -104,6 +117,123 @@ class SupabaseClient(
             .build()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw RuntimeException("Pin save failed (HTTP ${resp.code})")
+        }
+    }
+
+    // --- Multi-asset price triggers ---
+    fun fetchPriceTriggers(): List<PriceTrigger> {
+        if (!isConfigured) return emptyList()
+        val active = mutableListOf<PriceTrigger>()
+        val pageSize = 1000
+        var offset = 0
+        while (true) {
+            val req = baseRequest(
+                "mizan_price_triggers?active=eq.true&order=created_at.desc&limit=$pageSize&offset=$offset",
+            ).get().build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
+                val arr = JSONArray(resp.body?.string() ?: "[]")
+                for (i in 0 until arr.length()) {
+                    active.add(PriceTrigger.fromJson(arr.getJSONObject(i)))
+                }
+                if (arr.length() < pageSize) break
+                offset += pageSize
+            }
+        }
+        val history = mutableListOf<PriceTrigger>()
+        val histReq = baseRequest(
+            "mizan_price_triggers?active=eq.false&order=triggered_at.desc&limit=50",
+        ).get().build()
+        client.newCall(histReq).execute().use { resp ->
+            if (resp.isSuccessful) {
+                val arr = JSONArray(resp.body?.string() ?: "[]")
+                for (i in 0 until arr.length()) {
+                    history.add(PriceTrigger.fromJson(arr.getJSONObject(i)))
+                }
+            }
+        }
+        return active + history
+    }
+
+    fun createPriceTrigger(
+        ownerToken: String,
+        symbol: String,
+        label: String,
+        assetType: String,
+        direction: String,
+        targetPrice: Double,
+        anchorPrice: Double?,
+        note: String,
+    ): PriceTrigger {
+        if (!isConfigured) throw IllegalStateException("Supabase not configured")
+        if (ownerToken.isBlank()) throw IllegalStateException("Set Owner Token in Settings to sync triggers")
+        val payload = JSONObject()
+            .put("p_owner_token", ownerToken)
+            .put("p_symbol", symbol.uppercase())
+            .put("p_label", label.uppercase())
+            .put("p_asset_type", assetType.lowercase())
+            .put("p_direction", direction.uppercase())
+            .put("p_target_price", targetPrice)
+            .put("p_anchor_price", anchorPrice ?: JSONObject.NULL)
+            .put("p_note", note.trim())
+        val req = baseRequest("rpc/mizan_create_price_trigger")
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw RuntimeException("Create trigger failed (HTTP ${resp.code})")
+            return PriceTrigger.fromJson(JSONObject(resp.body?.string() ?: "{}"))
+        }
+    }
+
+    fun deletePriceTrigger(ownerToken: String, triggerId: Long) {
+        if (!isConfigured || triggerId <= 0 || ownerToken.isBlank()) return
+        val payload = JSONObject()
+            .put("p_owner_token", ownerToken)
+            .put("p_trigger_id", triggerId)
+        val req = baseRequest("rpc/mizan_delete_price_trigger")
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw RuntimeException("Delete trigger failed (HTTP ${resp.code})")
+        }
+    }
+
+    fun firePriceTrigger(
+        ownerToken: String,
+        triggerId: Long,
+        triggeredPrice: Double,
+        expectedGeneration: Int? = null,
+    ): PriceTrigger? {
+        if (!isConfigured || triggerId <= 0 || ownerToken.isBlank()) return null
+        val payload = JSONObject()
+            .put("p_owner_token", ownerToken)
+            .put("p_trigger_id", triggerId)
+            .put("p_triggered_price", triggeredPrice)
+            .put("p_expected_generation", expectedGeneration ?: JSONObject.NULL)
+            .put("p_mark_notify_pending", false)
+        val req = baseRequest("rpc/mizan_fire_price_trigger")
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val raw = resp.body?.string() ?: return null
+            val arr = JSONArray(raw)
+            return if (arr.length() > 0) PriceTrigger.fromJson(arr.getJSONObject(0)) else null
+        }
+    }
+
+    fun rearmPriceTrigger(ownerToken: String, triggerId: Long, anchorPrice: Double?): PriceTrigger {
+        if (!isConfigured || ownerToken.isBlank()) throw IllegalStateException("Owner Token required")
+        val payload = JSONObject()
+            .put("p_owner_token", ownerToken)
+            .put("p_trigger_id", triggerId)
+            .put("p_anchor_price", anchorPrice ?: JSONObject.NULL)
+        val req = baseRequest("rpc/mizan_rearm_price_trigger")
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw RuntimeException("Re-arm failed (HTTP ${resp.code})")
+            return PriceTrigger.fromJson(JSONObject(resp.body?.string() ?: "{}"))
         }
     }
 }

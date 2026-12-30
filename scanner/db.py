@@ -177,3 +177,104 @@ class SupabaseDB:
             headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
             json=payload,
         )
+
+    # --- mizan_price_triggers ---
+    def list_active_price_triggers(self) -> list[dict[str, Any]]:
+        all_rows: list[dict[str, Any]] = []
+        page_size = 1000
+        offset = 0
+        while True:
+            rows = self._req(
+                "GET",
+                "mizan_price_triggers",
+                params={
+                    "active": "eq.true",
+                    "order": "created_at.asc",
+                    "limit": str(page_size),
+                    "offset": str(offset),
+                },
+            )
+            if not isinstance(rows, list) or not rows:
+                break
+            all_rows.extend(rows)
+            if len(rows) < page_size:
+                break
+            offset += page_size
+        return all_rows
+
+    def list_pending_notification_triggers(self) -> list[dict[str, Any]]:
+        rows = self._req(
+            "GET",
+            "mizan_price_triggers",
+            params={"notify_pending": "eq.true", "order": "triggered_at.asc", "limit": "200"},
+        )
+        return rows if isinstance(rows, list) else []
+
+    def fire_price_trigger(
+        self,
+        trigger_id: int,
+        triggered_price: float,
+        expected_generation: int | None = None,
+        mark_notify_pending: bool = True,
+    ) -> dict[str, Any] | None:
+        if self.use_rpc_mode:
+            rows = self._req(
+                "POST",
+                "rpc/mizan_fire_price_trigger",
+                json={
+                    "p_owner_token": self.owner_token,
+                    "p_trigger_id": trigger_id,
+                    "p_triggered_price": triggered_price,
+                    "p_expected_generation": expected_generation,
+                    "p_mark_notify_pending": mark_notify_pending,
+                },
+            )
+            return rows[0] if isinstance(rows, list) and rows else None
+        params: dict[str, str] = {"id": f"eq.{trigger_id}", "active": "eq.true"}
+        if expected_generation is not None:
+            params["arming_generation"] = f"eq.{expected_generation}"
+        rows = self._req(
+            "PATCH",
+            "mizan_price_triggers",
+            params=params,
+            headers={"Prefer": "return=representation"},
+            json={
+                "active": False,
+                "triggered_at": datetime.now(timezone.utc).isoformat(),
+                "triggered_price": triggered_price,
+                "notify_pending": mark_notify_pending,
+                "delivered_channels": [],
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+        return rows[0] if isinstance(rows, list) and rows else None
+
+    def mark_trigger_notified(
+        self,
+        trigger_id: int,
+        delivered_channels: list[str],
+        clear_pending: bool,
+    ) -> None:
+        if self.use_rpc_mode:
+            self._req(
+                "POST",
+                "rpc/mizan_mark_trigger_notified",
+                json={
+                    "p_owner_token": self.owner_token,
+                    "p_trigger_id": trigger_id,
+                    "p_delivered_channels": delivered_channels,
+                    "p_clear_pending": clear_pending,
+                },
+            )
+            return
+        self._req(
+            "PATCH",
+            "mizan_price_triggers",
+            params={"id": f"eq.{trigger_id}"},
+            headers={"Prefer": "return=minimal"},
+            json={
+                "delivered_channels": delivered_channels,
+                "notify_pending": not clear_pending,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )

@@ -5,19 +5,66 @@ import org.json.JSONObject
 data class TickerItem(
     val symbol: String,
     val label: String,
-    val assetType: String,
-)
+    val assetType: String, // gold | material | crypto | stock
+    val name: String = label,
+) {
+    fun categoryTag(): String = when (assetType.lowercase()) {
+        "gold", "material" -> "MATERIAL"
+        "crypto" -> "CRYPTO"
+        else -> "STOCK"
+    }
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("symbol", symbol)
+        .put("label", label)
+        .put("asset_type", assetType)
+        .put("name", name)
+
+    companion object {
+        fun fromJson(obj: JSONObject): TickerItem {
+            val sym = obj.optString("symbol", "XAUTUSDT")
+            val lbl = obj.optString("label", sym)
+            return TickerItem(
+                symbol = sym,
+                label = lbl,
+                assetType = obj.optString("asset_type", "stock"),
+                name = obj.optString("name", lbl),
+            )
+        }
+    }
+}
 
 object WatchlistDefaults {
     val items = listOf(
-        TickerItem("XAUTUSDT", "GOLD", "gold"),
-        TickerItem("BTCUSDT", "BTC", "crypto"),
-        TickerItem("ETHUSDT", "ETH", "crypto"),
-        TickerItem("SOLUSDT", "SOL", "crypto"),
-        TickerItem("NVDA", "NVDA", "stock"),
-        TickerItem("MSFT", "MSFT", "stock"),
-        TickerItem("GOOGL", "GOOGL", "stock"),
+        TickerItem("XAUTUSDT", "GOLD", "gold", "Gold Spot (XAUT)"),
+        TickerItem("SI=F", "SILVER", "material", "Silver Futures"),
+        TickerItem("BTCUSDT", "BTC", "crypto", "Bitcoin"),
+        TickerItem("ETHUSDT", "ETH", "crypto", "Ethereum"),
+        TickerItem("SOLUSDT", "SOL", "crypto", "Solana"),
+        TickerItem("NVDA", "NVDA", "stock", "NVIDIA Corp."),
+        TickerItem("MSFT", "MSFT", "stock", "Microsoft Corp."),
+        TickerItem("GOOGL", "GOOGL", "stock", "Alphabet Inc."),
     )
+}
+
+data class ActiveSetup(
+    val symbol: String,
+    val assetType: String,
+    val breakoutLevel: Double,
+    val retestLow: Double?,
+    val candlesSince: Int,
+    val retested: Boolean,
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): ActiveSetup = ActiveSetup(
+            symbol = obj.optString("symbol", ""),
+            assetType = obj.optString("asset_type", "stock"),
+            breakoutLevel = obj.optDouble("breakout_level", 0.0),
+            retestLow = if (obj.isNull("retest_low") || !obj.has("retest_low")) null else obj.optDouble("retest_low"),
+            candlesSince = obj.optInt("candles_since", 0),
+            retested = obj.optBoolean("retested", false),
+        )
+    }
 }
 
 data class Signal(
@@ -80,10 +127,10 @@ data class Signal(
 }
 
 fun formatPrice(value: Double?): String {
-    if (value == null) return "—"
-    return if (kotlin.math.abs(value) >= 10.0) {
-        String.format(java.util.Locale.US, "%,.2f", value)
-    } else {
-        String.format(java.util.Locale.US, "%.4f", value)
+    if (value == null || !value.isFinite()) return "—"
+    return when {
+        kotlin.math.abs(value) >= 10.0 -> String.format(java.util.Locale.US, "%,.2f", value)
+        kotlin.math.abs(value) >= 1.0 -> String.format(java.util.Locale.US, "%.4f", value)
+        else -> String.format(java.util.Locale.US, "%.6f", value)
     }
 }

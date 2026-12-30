@@ -9,3 +9,8 @@
 | T4 | Android Messenger Chat-Head Overlay & 100-Trade Journal (`com.mizan.overlay`) | Done |
 | T5 | Public GitHub Repo (`kayo-isle69/mizan`), Secrets & CI/CD Workflows | Done |
 | T6 | CodeRabbit Review, Hardening Fixes & Final Verification | Done |
+
+---
+
+- [x] **Track: Chart-First Trading Terminal, Universal Search & Multi-Asset Price Triggers**
+  *Link: [./tracks/terminal_chart_search_triggers_20261230/index.md](./tracks/terminal_chart_search_triggers_20261230/index.md)*

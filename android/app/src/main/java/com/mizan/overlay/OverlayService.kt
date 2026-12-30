@@ -1,5 +1,6 @@
 package com.mizan.overlay
 
+import android.Manifest
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.Notification
@@ -11,6 +12,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -36,10 +38,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.Instant
 import kotlin.math.abs
 
 class OverlayService : Service() {
@@ -48,15 +52,33 @@ class OverlayService : Service() {
         const val ACTION_SET_TICKER = "com.mizan.overlay.SET_TICKER"
         const val ACTION_TEST_TIER1 = "com.mizan.overlay.TEST_TIER1"
         const val ACTION_TEST_TIER2 = "com.mizan.overlay.TEST_TIER2"
+        const val ACTION_START_WATCHER = "com.mizan.overlay.START_WATCHER"
+        const val ACTION_STOP_WATCHER = "com.mizan.overlay.STOP_WATCHER"
+        const val ACTION_SHOW_BUBBLE = "com.mizan.overlay.SHOW_BUBBLE"
+        const val ACTION_HIDE_BUBBLE = "com.mizan.overlay.HIDE_BUBBLE"
+        const val ACTION_REFRESH_TRIGGERS = "com.mizan.overlay.REFRESH_TRIGGERS"
+
         const val EXTRA_SYMBOL = "symbol"
+        const val EXTRA_LABEL = "label"
+        const val EXTRA_TYPE = "asset_type"
 
         private const val CHANNEL_SERVICE = "mizan_overlay_service"
         private const val CHANNEL_ALERTS = "mizan_signal_alerts"
+        private const val CHANNEL_PRICE_TRIGGERS = "mizan_price_triggers"
         private const val NOTIF_SERVICE_ID = 1001
         private const val NOTIF_ALERT_ID = 2001
+        private const val NOTIF_TRIGGER_BASE_ID = 3001
 
         @Volatile
         var isRunning: Boolean = false
+            private set
+
+        @Volatile
+        var isBubbleVisible: Boolean = false
+            private set
+
+        @Volatile
+        var isWatcherEnabled: Boolean = false
             private set
     }
 
@@ -72,13 +94,11 @@ class OverlayService : Service() {
     private var rootView: LinearLayout? = null
     private var params: WindowManager.LayoutParams? = null
 
-    // Collapsed chat-head views
     private var pillContainer: LinearLayout? = null
     private var statusDot: View? = null
     private var pillText: TextView? = null
     private var pulseAnim: ObjectAnimator? = null
 
-    // Expanded Messenger chat-head signal inspector card
     private var cardContainer: LinearLayout? = null
     private var cardHeaderTitle: TextView? = null
     private var cardTierBadge: TextView? = null
@@ -96,6 +116,7 @@ class OverlayService : Service() {
     @Volatile
     private var isScreenOn = true
     private var pollJob: Job? = null
+    private var triggerPollJob: Job? = null
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -125,12 +146,6 @@ class OverlayService : Service() {
         createNotificationChannels()
         startForegroundCompat()
 
-        // Guard against OS START_STICKY restart after overlay permission was revoked.
-        if (!Settings.canDrawOverlays(this)) {
-            stopSelf()
-            return
-        }
-
         ContextCompat.registerReceiver(
             this,
             screenReceiver,
@@ -142,41 +157,92 @@ class OverlayService : Service() {
         )
         receiverRegistered = true
 
-        setupOverlayView()
         loadInitialConfigAndLatestSignal()
-
         listener = SupabaseListener(onSignal = { signal -> onRealtimeSignal(signal) }).also {
             it.start()
         }
         startPricePolling()
+        startTriggerPolling()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!Settings.canDrawOverlays(this)) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        when (intent?.action) {
+        val action = intent?.action
+        when (action) {
+            ACTION_START_WATCHER -> {
+                isWatcherEnabled = true
+                if (triggerPollJob == null || triggerPollJob?.isActive != true) {
+                    startTriggerPolling()
+                } else {
+                    checkPriceTriggersOnce()
+                }
+            }
+            ACTION_STOP_WATCHER -> {
+                isWatcherEnabled = false
+                triggerPollJob?.cancel()
+                triggerPollJob = null
+                if (!isBubbleVisible) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+            }
+            ACTION_HIDE_BUBBLE -> {
+                detachOverlayView()
+                if (!isWatcherEnabled) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+            }
+            ACTION_REFRESH_TRIGGERS -> {
+                if (isWatcherEnabled) checkPriceTriggersOnce()
+            }
             ACTION_SET_TICKER -> {
-                val sym = intent.getStringExtra(EXTRA_SYMBOL)
-                val idx = WatchlistDefaults.items.indexOfFirst { it.symbol.equals(sym, true) }
-                if (idx >= 0) {
-                    tickerIndex = idx
-                    currentTicker = WatchlistDefaults.items[idx]
+                val sym = intent.getStringExtra(EXTRA_SYMBOL)?.uppercase()
+                if (!sym.isNullOrBlank()) {
+                    val list = devicePrefs.pinnedWatchlist
+                    val idx = list.indexOfFirst { it.symbol.equals(sym, true) }
+                    currentTicker = if (idx >= 0) {
+                        tickerIndex = idx
+                        list[idx]
+                    } else {
+                        TickerItem(
+                            symbol = sym,
+                            label = intent.getStringExtra(EXTRA_LABEL) ?: sym,
+                            assetType = intent.getStringExtra(EXTRA_TYPE) ?: "stock",
+                        )
+                    }
                     latestPrice = null
                     updateCollapsedUi()
+                    updateExpandedCardUi()
                     triggerImmediatePriceRefresh()
                 }
             }
-            ACTION_TEST_TIER1 -> onRealtimeSignal(sampleSignal(tier = 1))
-            ACTION_TEST_TIER2 -> onRealtimeSignal(sampleSignal(tier = 2))
+            ACTION_TEST_TIER1 -> {
+                ensureOverlayAttached()
+                onRealtimeSignal(sampleSignal(tier = 1))
+            }
+            ACTION_TEST_TIER2 -> {
+                ensureOverlayAttached()
+                onRealtimeSignal(sampleSignal(tier = 2))
+            }
+            else -> {
+                // Default / ACTION_SHOW_BUBBLE: attach floating chat head when overlay perm is granted
+                if (Settings.canDrawOverlays(this)) {
+                    ensureOverlayAttached()
+                } else if (!isWatcherEnabled && devicePrefs.localTriggers.none { it.active }) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+            }
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
         isRunning = false
+        isBubbleVisible = false
+        isWatcherEnabled = false
         pollJob?.cancel()
+        triggerPollJob?.cancel()
         listener?.stop()
         listener = null
         pulseAnim?.cancel()
@@ -187,14 +253,7 @@ class OverlayService : Service() {
             }
             receiverRegistered = false
         }
-        rootView?.let {
-            if (it.isAttachedToWindow) {
-                try {
-                    wm.removeView(it)
-                } catch (_: Exception) {
-                }
-            }
-        }
+        detachOverlayView()
         scope.cancel()
         super.onDestroy()
     }
@@ -209,17 +268,50 @@ class OverlayService : Service() {
             setStroke(dp(strokeDp), Color.parseColor(strokeHex))
         }
 
+    private fun ensureOverlayAttached() {
+        if (rootView != null || !Settings.canDrawOverlays(this)) return
+        setupOverlayView()
+        isBubbleVisible = true
+        updateCollapsedUi()
+        updateExpandedCardUi()
+    }
+
+    private fun detachOverlayView() {
+        pulseAnim?.cancel()
+        rootView?.let {
+            if (it.isAttachedToWindow) {
+                try {
+                    wm.removeView(it)
+                } catch (_: Exception) {
+                }
+            }
+        }
+        rootView = null
+        params = null
+        pillContainer = null
+        statusDot = null
+        pillText = null
+        cardContainer = null
+        cardHeaderTitle = null
+        cardTierBadge = null
+        cardHalalText = null
+        cardReasonText = null
+        cardLevelsText = null
+        cardAckBtn = null
+        isExpanded = false
+        isBubbleVisible = false
+    }
+
     private fun setupOverlayView() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
 
-        // --- Collapsed Chat-Head Pill ---
         val pill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(8), dp(14), dp(8))
-            background = roundedBg("#111216", "#2A2D34", 24, 2)
+            background = roundedBg("#0B0E11", "#2B3139", 24, 2)
             elevation = dp(8).toFloat()
         }
 
@@ -229,26 +321,25 @@ class OverlayService : Service() {
             }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#6B7280"))
+                setColor(DesignTokens.TRADING_UP)
             }
         }
 
         val pillLabel = TextView(this).apply {
-            setTextColor(Color.parseColor("#F5F1E8"))
+            setTextColor(DesignTokens.TEXT_PRIMARY)
             textSize = 13f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             text = "${currentTicker.label} …"
         }
 
         pill.addView(dot)
         pill.addView(pillLabel)
 
-        // --- Expanded Messenger Chat-Head Inspector Card ---
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
             setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = roundedBg("#14161D", "#2A2D34", 16, 2)
+            background = roundedBg("#1E2329", "#2B3139", 14, 2)
             elevation = dp(12).toFloat()
             layoutParams = LinearLayout.LayoutParams(dp(300), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(6)
@@ -261,7 +352,7 @@ class OverlayService : Service() {
         }
 
         val headerTitle = TextView(this).apply {
-            setTextColor(Color.parseColor("#F5F1E8"))
+            setTextColor(DesignTokens.TEXT_STRONG)
             textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -269,7 +360,7 @@ class OverlayService : Service() {
         }
 
         val closeBtn = TextView(this).apply {
-            setTextColor(Color.parseColor("#9CA3AF"))
+            setTextColor(DesignTokens.TEXT_MUTED_STRONG)
             textSize = 16f
             setPadding(dp(8), dp(2), dp(4), dp(2))
             text = "✕"
@@ -279,7 +370,7 @@ class OverlayService : Service() {
         headerRow.addView(closeBtn)
 
         val tierBadge = TextView(this).apply {
-            setTextColor(Color.parseColor("#F59E0B"))
+            setTextColor(DesignTokens.PRIMARY)
             textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
             setPadding(0, dp(4), 0, dp(2))
@@ -287,23 +378,23 @@ class OverlayService : Service() {
         }
 
         val halalText = TextView(this).apply {
-            setTextColor(Color.parseColor("#10B981"))
+            setTextColor(DesignTokens.TRADING_UP)
             textSize = 11.5f
             setPadding(0, 0, 0, dp(6))
-            text = "🕌 Halal Gate: Fail-Closed Active"
+            text = "Halal Gate: Fail-Closed Active"
         }
 
         val reasonText = TextView(this).apply {
-            setTextColor(Color.parseColor("#E5E7EB"))
+            setTextColor(DesignTokens.TEXT_PRIMARY)
             textSize = 12.5f
             setLineSpacing(dp(2).toFloat(), 1f)
             setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = roundedBg("#1B1E27", "#2A2D34", 10, 1)
-            text = "Waiting for a Shariah-verified Tier 1 breakout or Tier 2 pullback reclaim signal."
+            background = roundedBg("#0B0E11", "#2B3139", 8, 1)
+            text = "Watching Shariah-verified strategy setups & your active price triggers."
         }
 
         val levelsText = TextView(this).apply {
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(DesignTokens.TEXT_MUTED_STRONG)
             textSize = 12f
             typeface = Typeface.MONOSPACE
             setPadding(0, dp(8), 0, dp(10))
@@ -323,13 +414,13 @@ class OverlayService : Service() {
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.parseColor(fgHex))
                 setPadding(dp(8), dp(8), dp(8), dp(8))
-                background = roundedBg(bgHex, "#2A2D34", 10, 1)
+                background = roundedBg(bgHex, "#2B3139", 8, 1)
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight).apply {
                     marginEnd = dp(6)
                 }
             }
 
-        val openAppBtn = makeActionBtn("Open App", "#10B981", "#0B110E", 1.3f).apply {
+        val openAppBtn = makeActionBtn("Open Chart", "#FCD535", "#181A20", 1.3f).apply {
             setOnClickListener {
                 toggleExpanded(false)
                 val launch = Intent(this@OverlayService, MainActivity::class.java).apply {
@@ -339,11 +430,11 @@ class OverlayService : Service() {
             }
         }
 
-        val ackBtn = makeActionBtn("Ack", "#1F2937", "#F5F1E8", 0.85f).apply {
+        val ackBtn = makeActionBtn("Ack", "#2B3139", "#EAECEF", 0.85f).apply {
             setOnClickListener { acknowledgeActiveSignal() }
         }
 
-        val nextBtn = makeActionBtn("Next", "#1F2937", "#F5F1E8", 0.85f).apply {
+        val nextBtn = makeActionBtn("Next", "#2B3139", "#EAECEF", 0.85f).apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
             setOnClickListener { cycleTicker() }
         }
@@ -362,7 +453,6 @@ class OverlayService : Service() {
         root.addView(pill)
         root.addView(card)
 
-        // Drag + tap handler on the floating chat head pill with display-bounds clamping
         var initialX = 0
         var initialY = 0
         var initialTouchX = 0f
@@ -434,8 +524,10 @@ class OverlayService : Service() {
     }
 
     private fun cycleTicker() {
-        tickerIndex = (tickerIndex + 1) % WatchlistDefaults.items.size
-        val next = WatchlistDefaults.items[tickerIndex]
+        val list = devicePrefs.pinnedWatchlist
+        if (list.isEmpty()) return
+        tickerIndex = (tickerIndex + 1) % list.size
+        val next = list[tickerIndex]
         currentTicker = next
         latestPrice = null
         updateCollapsedUi()
@@ -462,7 +554,7 @@ class OverlayService : Service() {
         if (sig.id > 0) {
             val token = devicePrefs.ownerToken
             if (token.isBlank()) {
-                Toast.makeText(this, "Dismissed locally — set Owner Token in App to sync ack", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Dismissed locally — set Owner Token in Settings to sync ack", Toast.LENGTH_SHORT).show()
                 return
             }
             scope.launch(Dispatchers.IO) {
@@ -476,10 +568,7 @@ class OverlayService : Service() {
 
     private fun onRealtimeSignal(signal: Signal) {
         val current = activeSignal
-        // Never allow a lower-priority Tier 1 forming alert to overwrite an unacknowledged Tier 2 BUY alert.
-        if (current != null && current.tier == 2 && signal.tier == 1) {
-            return
-        }
+        if (current != null && current.tier == 2 && signal.tier == 1) return
         activeSignal = signal
         updateCollapsedUi()
         updateExpandedCardUi()
@@ -500,8 +589,8 @@ class OverlayService : Service() {
 
         when {
             sig != null && sig.tier == 2 -> {
-                pill.background = roundedBg("#0D261F", "#10B981", 24, 2)
-                (dot.background as? GradientDrawable)?.setColor(Color.parseColor("#10B981"))
+                pill.background = roundedBg("#102920", "#0ECB81", 24, 2)
+                (dot.background as? GradientDrawable)?.setColor(DesignTokens.TRADING_UP)
                 tv.text = "⚡ BUY ${sig.symbol} • $${formatPrice(sig.entryPrice)}"
                 pulseAnim = ObjectAnimator.ofFloat(pill, "alpha", 1f, 0.72f, 1f).apply {
                     duration = 1100
@@ -511,13 +600,13 @@ class OverlayService : Service() {
                 }
             }
             sig != null && sig.tier == 1 -> {
-                pill.background = roundedBg("#261D0D", "#F59E0B", 24, 2)
-                (dot.background as? GradientDrawable)?.setColor(Color.parseColor("#F59E0B"))
+                pill.background = roundedBg("#2B2410", "#FCD535", 24, 2)
+                (dot.background as? GradientDrawable)?.setColor(DesignTokens.PRIMARY)
                 tv.text = "👀 ${sig.symbol} BREAKOUT"
             }
             else -> {
-                pill.background = roundedBg("#111216", "#2A2D34", 24, 2)
-                (dot.background as? GradientDrawable)?.setColor(Color.parseColor("#10B981"))
+                pill.background = roundedBg("#0B0E11", "#2B3139", 24, 2)
+                (dot.background as? GradientDrawable)?.setColor(DesignTokens.TRADING_UP)
                 val priceTxt = latestPrice?.let { "$${formatPrice(it)}" } ?: "…"
                 tv.text = "${currentTicker.label} $priceTxt"
             }
@@ -529,12 +618,12 @@ class OverlayService : Service() {
         val card = cardContainer ?: return
         if (sig != null) {
             val isT2 = sig.tier == 2
-            val accent = if (isT2) "#10B981" else "#F59E0B"
-            card.background = roundedBg("#14161D", accent, 16, 2)
+            val accent = if (isT2) "#0ECB81" else "#FCD535"
+            card.background = roundedBg("#1E2329", accent, 14, 2)
             cardHeaderTitle?.text = "MIZAN • ${sig.symbol}"
             cardTierBadge?.setTextColor(Color.parseColor(accent))
             cardTierBadge?.text = if (isT2) "⚡ TIER 2 CONFIRMED ENTRY" else "👀 TIER 1 BREAKOUT FORMING"
-            cardHalalText?.text = "🕌 Halal Gate: PASS (${sig.shariahStatus}) • Feed: ${sig.providerUsed}"
+            cardHalalText?.text = "Halal Gate: PASS (${sig.shariahStatus}) • Feed: ${sig.providerUsed}"
             cardReasonText?.text = sig.reasonSummary.ifBlank { "All Mizan strategy requirements satisfied." }
             cardLevelsText?.text =
                 "Entry: $${formatPrice(sig.entryPrice)}  |  SL: $${formatPrice(sig.stopLoss)}\n" +
@@ -542,15 +631,16 @@ class OverlayService : Service() {
                 "RSI: ${sig.rsi14}  |  ATR: ${formatPrice(sig.atr14)}  |  Vol: ${sig.volumeRatio}x"
             cardAckBtn?.visibility = View.VISIBLE
         } else {
-            card.background = roundedBg("#14161D", "#2A2D34", 16, 2)
+            card.background = roundedBg("#1E2329", "#2B3139", 14, 2)
             cardHeaderTitle?.text = "MIZAN • ${currentTicker.label}"
-            cardTierBadge?.setTextColor(Color.parseColor("#9CA3AF"))
-            cardTierBadge?.text = "LIVE WATCH • No unacknowledged alert"
-            cardHalalText?.text = "🕌 Sharlife Fail-Closed Gate Active"
+            cardTierBadge?.setTextColor(DesignTokens.TEXT_MUTED_STRONG)
+            val activeTrigCount = devicePrefs.localTriggers.count { it.active }
+            cardTierBadge?.text = "LIVE WATCH • $activeTrigCount active price trigger(s)"
+            cardHalalText?.text = "Sharlife Fail-Closed Gate Active"
             val p = latestPrice?.let { "$${formatPrice(it)}" } ?: "Fetching…"
             cardReasonText?.text =
-                "Tracking ${currentTicker.symbol} live ($p). Tap Open App to review signal history or log your 100-trade manual entries."
-            cardLevelsText?.text = "Strategy: 4H Gold/Crypto • 1D Stocks • Strict 2-Step Retest"
+                "Tracking ${currentTicker.symbol} live ($p). Tap Open Chart to view candlesticks, strategy match %, or manage price alerts."
+            cardLevelsText?.text = "4H Gold/Crypto • 1D Stocks/Materials • Live Price Triggers"
             cardAckBtn?.visibility = View.GONE
         }
     }
@@ -569,10 +659,13 @@ class OverlayService : Service() {
             }
             withContext(Dispatchers.Main) {
                 if (cfg != null) {
-                    val idx = WatchlistDefaults.items.indexOfFirst { it.symbol.equals(cfg.symbol, true) }
+                    val list = devicePrefs.pinnedWatchlist
+                    val idx = list.indexOfFirst { it.symbol.equals(cfg.symbol, true) }
                     if (idx >= 0) {
                         tickerIndex = idx
-                        currentTicker = WatchlistDefaults.items[idx]
+                        currentTicker = list[idx]
+                    } else {
+                        currentTicker = cfg
                     }
                 }
                 if (latestUnacked != null && (activeSignal == null || latestUnacked.id > (activeSignal?.id ?: -1L))) {
@@ -588,7 +681,7 @@ class OverlayService : Service() {
         pollJob?.cancel()
         pollJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
-                if (isScreenOn) {
+                if (isScreenOn && isBubbleVisible) {
                     val target = currentTicker
                     val price = priceFetcher.fetchPrice(target)
                     if (price != null) {
@@ -602,6 +695,105 @@ class OverlayService : Service() {
                     }
                 }
                 delay(5_000L)
+            }
+        }
+    }
+
+    private fun startTriggerPolling() {
+        triggerPollJob?.cancel()
+        triggerPollJob = scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                if (isWatcherEnabled) {
+                    runTriggerCheckInternal()
+                }
+                delay(if (isScreenOn) 20_000L else 60_000L)
+            }
+        }
+    }
+
+    private fun checkPriceTriggersOnce() {
+        scope.launch(Dispatchers.IO) { runTriggerCheckInternal() }
+    }
+
+    private fun hasNotificationPermission(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private suspend fun runTriggerCheckInternal() {
+        if (!currentCoroutineContext().isActive) return
+        // Do not silently consume triggers on Android 13+ before notification permission is granted.
+        if (!hasNotificationPermission()) return
+
+        val triggers = try {
+            if (supabaseClient.isConfigured) {
+                val remote = supabaseClient.fetchPriceTriggers()
+                devicePrefs.mergeRemoteTriggers(remote)
+            } else {
+                devicePrefs.localTriggers
+            }
+        } catch (_: Exception) {
+            devicePrefs.localTriggers
+        }
+
+        val active = triggers.filter { it.active }
+        if (active.isEmpty()) return
+
+        val quoteCache = HashMap<String, Double?>()
+        val token = devicePrefs.ownerToken
+
+        for (trig in active) {
+            if (!currentCoroutineContext().isActive) return
+            val cacheKey = "${trig.symbol}:${trig.assetType}"
+            val price = if (quoteCache.containsKey(cacheKey)) {
+                quoteCache[cacheKey]
+            } else {
+                val fetched = priceFetcher.fetchPrice(TickerItem(trig.symbol, trig.label, trig.assetType))
+                quoteCache[cacheKey] = fetched
+                fetched
+            } ?: continue
+
+            if (!currentCoroutineContext().isActive) return
+
+            if (!PriceTriggerMatcher.isHit(trig.direction, trig.targetPrice, price, trig.anchorPrice)) {
+                // Establish a baseline for TOUCH triggers created when an initial quote was unavailable.
+                if (trig.direction == "TOUCH" && trig.anchorPrice == null) {
+                    devicePrefs.upsertLocalTrigger(trig.copy(anchorPrice = price))
+                }
+                continue
+            }
+
+            if (trig.id > 0 && supabaseClient.isConfigured) {
+                if (token.isNotBlank()) {
+                    val fired = try {
+                        supabaseClient.firePriceTrigger(token, trig.id, price, expectedGeneration = trig.armingGeneration)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (fired != null) {
+                        devicePrefs.upsertLocalTrigger(fired)
+                        devicePrefs.markNotifiedReceipt(trig.id, trig.armingGeneration)
+                        // NotificationManager & Vibrator are thread-safe; deliver directly so Main cancellation cannot drop it.
+                        postPriceTriggerNotification(trig, price)
+                        vibrateUrgent()
+                    }
+                } else if (!devicePrefs.hasNotifiedReceipt(trig.id, trig.armingGeneration)) {
+                    // Without an owner token, do not clobber remote active state; record a per-device receipt so it notifies once.
+                    devicePrefs.markNotifiedReceipt(trig.id, trig.armingGeneration)
+                    postPriceTriggerNotification(trig, price)
+                    vibrateUrgent()
+                }
+            } else {
+                // Local-only trigger (negative ID): post notification first, then commit inactive state.
+                if (!currentCoroutineContext().isActive) return
+                postPriceTriggerNotification(trig, price)
+                vibrateUrgent()
+                val updated = trig.copy(
+                    active = false,
+                    triggeredAt = Instant.now().toString(),
+                    triggeredPrice = price,
+                )
+                devicePrefs.upsertLocalTrigger(updated)
             }
         }
     }
@@ -663,10 +855,13 @@ class OverlayService : Service() {
     private fun createNotificationChannels() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_SERVICE, "Mizan Overlay", NotificationManager.IMPORTANCE_LOW),
+            NotificationChannel(CHANNEL_SERVICE, "Mizan Active Watcher", NotificationManager.IMPORTANCE_LOW),
         )
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_ALERTS, "Mizan Buy Signals", NotificationManager.IMPORTANCE_HIGH),
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_PRICE_TRIGGERS, "Mizan Price Alerts", NotificationManager.IMPORTANCE_HIGH),
         )
     }
 
@@ -679,8 +874,8 @@ class OverlayService : Service() {
         )
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_SERVICE)
             .setSmallIcon(android.R.drawable.ic_menu_compass)
-            .setContentTitle("Mizan Chat Head Active")
-            .setContentText("Listening for Shariah-verified signals on Supabase Realtime")
+            .setContentTitle("Mizan Terminal Watcher Active")
+            .setContentText("Monitoring live price triggers & Shariah-verified signals")
             .setContentIntent(pi)
             .setOngoing(true)
             .build()
@@ -707,6 +902,37 @@ class OverlayService : Service() {
             .setContentTitle("⚡ MIZAN BUY: ${signal.symbol} ($${formatPrice(signal.entryPrice)})")
             .setContentText(signal.reasonSummary)
             .setStyle(NotificationCompat.BigTextStyle().bigText(signal.reasonSummary))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(notifId, notif)
+    }
+
+    private fun postPriceTriggerNotification(trigger: PriceTrigger, livePrice: Double) {
+        val pi = PendingIntent.getActivity(
+            this,
+            2,
+            Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val verb = when (trigger.direction) {
+            "UP" -> "crossed above"
+            "DOWN" -> "dropped below"
+            else -> "touched"
+        }
+        val title = "🔔 ${trigger.label} ${trigger.direction} $${formatPrice(trigger.targetPrice)}"
+        val notePart = if (trigger.note.isNotBlank()) " • ${trigger.note}" else ""
+        val body = "${trigger.symbol} $verb $${formatPrice(trigger.targetPrice)} (live: $${formatPrice(livePrice)})$notePart"
+        val notifId = NOTIF_TRIGGER_BASE_ID + (abs(trigger.id) % 1000).toInt()
+
+        val notif = NotificationCompat.Builder(this, CHANNEL_PRICE_TRIGGERS)
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(pi)

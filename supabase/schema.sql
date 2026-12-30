@@ -67,9 +67,15 @@ create table if not exists public.mizan_overlay_config (
   id integer primary key check (id = 1),
   pinned_symbol text not null default 'XAUTUSDT',
   pinned_label text not null default 'GOLD',
-  pinned_type text not null default 'gold' check (pinned_type in ('gold', 'crypto', 'stock')),
+  pinned_type text not null default 'gold' check (pinned_type in ('gold', 'material', 'crypto', 'stock')),
   updated_at timestamptz not null default now()
 );
+
+alter table public.mizan_overlay_config
+  drop constraint if exists mizan_overlay_config_pinned_type_check;
+alter table public.mizan_overlay_config
+  add constraint mizan_overlay_config_pinned_type_check
+  check (pinned_type in ('gold', 'material', 'crypto', 'stock'));
 
 insert into public.mizan_overlay_config (id, pinned_symbol, pinned_label, pinned_type)
 values (1, 'XAUTUSDT', 'GOLD', 'gold')
@@ -220,10 +226,10 @@ as $$
 begin
   perform public._mizan_assert_owner(p_owner_token);
 
-  if p_type not in ('gold', 'crypto', 'stock') then
+  if p_type not in ('gold', 'material', 'crypto', 'stock') then
     raise exception 'Invalid asset type: %', p_type;
   end if;
-  if p_symbol !~ '^[A-Za-z0-9._-]{1,16}$' or p_label !~ '^[A-Za-z0-9 ._-]{1,16}$' then
+  if p_symbol !~ '^[A-Za-z0-9.=^_-]{1,20}$' or p_label !~ '^[A-Za-z0-9 .=^_-]{1,20}$' then
     raise exception 'Invalid symbol or label format';
   end if;
 
@@ -414,3 +420,233 @@ grant execute on function public.mizan_scanner_delete_setup(text, text) to anon,
 grant execute on function public.mizan_scanner_insert_signal(text, integer, text, text, text, double precision, double precision, double precision, double precision, double precision, double precision, double precision, double precision, double precision, text, double precision, double precision, text) to anon, authenticated, service_role;
 grant execute on function public.mizan_scanner_get_shariah(text, text) to anon, authenticated, service_role;
 grant execute on function public.mizan_scanner_upsert_shariah(text, text, boolean, text) to anon, authenticated, service_role;
+
+-- 6. Multi-asset user price triggers (UP / DOWN / TOUCH)
+create table if not exists public.mizan_price_triggers (
+  id bigint generated always as identity primary key,
+  created_at timestamptz not null default now(),
+  symbol text not null,
+  label text not null,
+  asset_type text not null check (asset_type in ('gold', 'material', 'crypto', 'stock')),
+  direction text not null check (direction in ('UP', 'DOWN', 'TOUCH')),
+  target_price double precision not null check (target_price > 0),
+  anchor_price double precision check (anchor_price is null or anchor_price > 0),
+  note text not null default '',
+  active boolean not null default true,
+  arming_generation integer not null default 1,
+  notify_pending boolean not null default false,
+  delivered_channels text[] not null default '{}',
+  triggered_at timestamptz,
+  triggered_price double precision,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.mizan_price_triggers
+  add column if not exists arming_generation integer not null default 1,
+  add column if not exists notify_pending boolean not null default false,
+  add column if not exists delivered_channels text[] not null default '{}';
+
+create index if not exists idx_mizan_price_triggers_active
+  on public.mizan_price_triggers (active, created_at desc);
+
+alter table public.mizan_price_triggers enable row level security;
+
+drop policy if exists "mizan_price_triggers_anon_select" on public.mizan_price_triggers;
+create policy "mizan_price_triggers_anon_select"
+  on public.mizan_price_triggers for select
+  to anon, authenticated
+  using (true);
+
+create or replace function public.mizan_create_price_trigger(
+  p_owner_token text,
+  p_symbol text,
+  p_label text,
+  p_asset_type text,
+  p_direction text,
+  p_target_price double precision,
+  p_anchor_price double precision default null,
+  p_note text default ''
+)
+returns public.mizan_price_triggers
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  inserted_row public.mizan_price_triggers;
+begin
+  perform public._mizan_assert_owner(p_owner_token);
+
+  if p_asset_type not in ('gold', 'material', 'crypto', 'stock') then
+    raise exception 'Invalid asset_type: %', p_asset_type;
+  end if;
+  if p_direction not in ('UP', 'DOWN', 'TOUCH') then
+    raise exception 'Invalid direction: %', p_direction;
+  end if;
+  if p_symbol !~ '^[A-Za-z0-9.=^_-]{1,20}$' or p_label !~ '^[A-Za-z0-9 .=^_-]{1,24}$' then
+    raise exception 'Invalid symbol or label format';
+  end if;
+  if p_target_price is null or p_target_price <= 0 or p_target_price = 'NaN'::double precision or abs(p_target_price) = 'Infinity'::double precision then
+    raise exception 'target_price must be a finite positive number';
+  end if;
+  if p_anchor_price is not null and (p_anchor_price <= 0 or p_anchor_price = 'NaN'::double precision or abs(p_anchor_price) = 'Infinity'::double precision) then
+    raise exception 'anchor_price must be a finite positive number';
+  end if;
+
+  insert into public.mizan_price_triggers (
+    symbol, label, asset_type, direction, target_price, anchor_price, note, active, updated_at
+  )
+  values (
+    upper(trim(p_symbol)),
+    upper(trim(p_label)),
+    p_asset_type,
+    upper(trim(p_direction)),
+    p_target_price,
+    p_anchor_price,
+    left(coalesce(p_note, ''), 300),
+    true,
+    now()
+  )
+  returning * into inserted_row;
+
+  return inserted_row;
+end;
+$$;
+
+create or replace function public.mizan_delete_price_trigger(
+  p_owner_token text,
+  p_trigger_id bigint
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform public._mizan_assert_owner(p_owner_token);
+  delete from public.mizan_price_triggers where id = p_trigger_id;
+end;
+$$;
+
+drop function if exists public.mizan_fire_price_trigger(text, bigint, double precision);
+create or replace function public.mizan_fire_price_trigger(
+  p_owner_token text,
+  p_trigger_id bigint,
+  p_triggered_price double precision,
+  p_expected_generation integer default null,
+  p_mark_notify_pending boolean default false
+)
+returns setof public.mizan_price_triggers
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform public._mizan_assert_owner(p_owner_token);
+  if p_triggered_price is null or p_triggered_price <= 0 or p_triggered_price = 'NaN'::double precision or abs(p_triggered_price) = 'Infinity'::double precision then
+    raise exception 'triggered_price must be a finite positive number';
+  end if;
+
+  -- Atomic guard: scoped to active = true AND evaluated arming_generation to prevent stale claims after re-arm.
+  return query
+    update public.mizan_price_triggers
+    set
+      active = false,
+      triggered_at = now(),
+      triggered_price = p_triggered_price,
+      notify_pending = p_mark_notify_pending,
+      delivered_channels = '{}',
+      updated_at = now()
+    where id = p_trigger_id
+      and active = true
+      and (p_expected_generation is null or arming_generation = p_expected_generation)
+    returning *;
+end;
+$$;
+
+create or replace function public.mizan_rearm_price_trigger(
+  p_owner_token text,
+  p_trigger_id bigint,
+  p_anchor_price double precision default null
+)
+returns public.mizan_price_triggers
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  updated_row public.mizan_price_triggers;
+begin
+  perform public._mizan_assert_owner(p_owner_token);
+  if p_anchor_price is not null and (p_anchor_price <= 0 or p_anchor_price = 'NaN'::double precision or abs(p_anchor_price) = 'Infinity'::double precision) then
+    raise exception 'anchor_price must be a finite positive number';
+  end if;
+
+  update public.mizan_price_triggers
+  set
+    active = true,
+    arming_generation = arming_generation + 1,
+    anchor_price = coalesce(p_anchor_price, anchor_price),
+    triggered_at = null,
+    triggered_price = null,
+    notify_pending = false,
+    delivered_channels = '{}',
+    updated_at = now()
+  where id = p_trigger_id
+  returning * into updated_row;
+
+  if not found then
+    raise exception 'Price trigger % not found', p_trigger_id;
+  end if;
+
+  return updated_row;
+end;
+$$;
+
+create or replace function public.mizan_mark_trigger_notified(
+  p_owner_token text,
+  p_trigger_id bigint,
+  p_delivered_channels text[],
+  p_clear_pending boolean
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform public._mizan_assert_owner(p_owner_token);
+  update public.mizan_price_triggers
+  set
+    delivered_channels = coalesce(p_delivered_channels, '{}'),
+    notify_pending = not p_clear_pending,
+    updated_at = now()
+  where id = p_trigger_id;
+end;
+$$;
+
+revoke all on function public.mizan_create_price_trigger(text, text, text, text, text, double precision, double precision, text) from public;
+revoke all on function public.mizan_delete_price_trigger(text, bigint) from public;
+revoke all on function public.mizan_fire_price_trigger(text, bigint, double precision, integer, boolean) from public;
+revoke all on function public.mizan_rearm_price_trigger(text, bigint, double precision) from public;
+revoke all on function public.mizan_mark_trigger_notified(text, bigint, text[], boolean) from public;
+
+grant execute on function public.mizan_create_price_trigger(text, text, text, text, text, double precision, double precision, text) to anon, authenticated, service_role;
+grant execute on function public.mizan_delete_price_trigger(text, bigint) to anon, authenticated, service_role;
+grant execute on function public.mizan_fire_price_trigger(text, bigint, double precision, integer, boolean) to anon, authenticated, service_role;
+grant execute on function public.mizan_rearm_price_trigger(text, bigint, double precision) to anon, authenticated, service_role;
+grant execute on function public.mizan_mark_trigger_notified(text, bigint, text[], boolean) to anon, authenticated, service_role;
+
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_publication_tables
+    where pubname = 'supabase_realtime'
+      and schemaname = 'public'
+      and tablename = 'mizan_price_triggers'
+  ) then
+    alter publication supabase_realtime add table public.mizan_price_triggers;
+  end if;
+end;
+$$;
