@@ -33,8 +33,9 @@ Adapted from the **Binance Dark Terminal** aesthetic (`awesome-design-md/design-
 - **Borders:** 1dp `#2B3139` hairlines on dark cards; accent hairline (`#0ECB81` / `#FCD535` / `#F6465D`) only for active status badges or alert cards.
 - **Touch Targets:** Minimum `40dp–44dp` height for primary CTAs, bottom nav items, and list rows.
 
-## 4. Information Architecture (4-Tab Terminal)
-1. **Chart (Home):** Top universal search bar (`Materials · Stocks · Crypto`) → horizontal watchlist chips → live asset price & quick actions (`+ Alert`, `Pin`, `Chat Head`) → interactive Candlestick + EMA 7/14/28 + Trigger Line chart → **Strategy Match %** meter with 6 itemized Mizan rule rows & live indicators.
-2. **Alerts:** Multi-asset price trigger builder (`UP ≥ / DOWN ≤ / TOUCH`) + Active & Triggered lists with live distance `%`, Re-arm, and Delete.
-3. **Journal:** 100-Trade Validation stats & filterable signal history (`All / Pending / Logged`).
-4. **Settings:** Overlay/Notification permissions, Device Keys, Floating Chat-Head toggle, Pinned Chat-Head ticker, and Test Tier 1/2 Glow.
+## 4. Information Architecture (5-Tab Terminal)
+1. **Chart (Home):** Top universal search bar (`Materials · Stocks · Crypto`) → `✎ Wishlist` manager chip + horizontal live wishlist chips → live asset price & quick actions (`+ Price Alert`, `★ Watched`, `Head`, `↻`) → interactive Candlestick + EMA 7/14/28 + Trigger Line chart → **Strategy Match %** meter with 6 itemized Mizan rule rows & live indicators.
+2. **Calc (Profit Target):** Fee-aware spot target-sell-price calculator (default **0.1% Buy + 0.1% Sell = 0.2% round-trip**, editable with presets; **USDT ($)** default / **%** toggle; 1-tap `Use Live` chart price fill; hero exact sell price, breakeven, fee breakdown & `+ Set Price Alert at Target`).
+3. **Alerts:** Multi-asset price trigger builder (`UP ≥ / DOWN ≤ / TOUCH`) + Active & Triggered lists with live distance `%`, Re-arm, and Delete.
+4. **Journal:** 100-Trade Validation stats & filterable signal history (`All / Pending / Logged`).
+5. **Settings:** Mizan Account Email/Password Sign-In & Cloud Backup (syncing Wishlist, Owner Token, and Finnhub key privately via Supabase Auth RLS), Wishlist Manager, Overlay/Notification permissions, Device Keys, Multi-Asset Floating Overlay toggle, and Test Tier 1/2 Glow.

@@ -120,6 +120,40 @@ class SupabaseClient(
         }
     }
 
+    fun fetchSyncedWatchlist(): List<TickerItem> {
+        if (!isConfigured) return emptyList()
+        val req = baseRequest("mizan_overlay_config?id=eq.1&select=watchlist&limit=1").get().build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return emptyList()
+            val arr = JSONArray(resp.body?.string() ?: "[]")
+            if (arr.length() == 0) return emptyList()
+            val wl = arr.getJSONObject(0).optJSONArray("watchlist") ?: return emptyList()
+            val out = mutableListOf<TickerItem>()
+            for (i in 0 until wl.length()) {
+                wl.optJSONObject(i)?.let { out.add(TickerItem.fromJson(it)) }
+            }
+            return out
+        }
+    }
+
+    fun updateWatchlist(items: List<TickerItem>, ownerToken: String) {
+        if (!isConfigured || ownerToken.isBlank()) return
+        if (items.size > DevicePrefs.MAX_WISHLIST_SIZE) {
+            throw IllegalArgumentException("Wishlist exceeds maximum of ${DevicePrefs.MAX_WISHLIST_SIZE} assets")
+        }
+        val wlArr = JSONArray()
+        items.forEach { wlArr.put(it.toJson()) }
+        val payload = JSONObject()
+            .put("p_watchlist", wlArr)
+            .put("p_owner_token", ownerToken)
+        val req = baseRequest("rpc/mizan_set_watchlist")
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw RuntimeException("Watchlist sync failed (HTTP ${resp.code})")
+        }
+    }
+
     // --- Multi-asset price triggers ---
     fun fetchPriceTriggers(): List<PriceTrigger> {
         if (!isConfigured) return emptyList()

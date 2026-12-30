@@ -178,6 +178,19 @@ class SupabaseDB:
             json=payload,
         )
 
+    # --- mizan_overlay_config (synced wishlist) ---
+    def get_synced_watchlist(self) -> list[dict[str, Any]] | None:
+        rows = self._req(
+            "GET",
+            "mizan_overlay_config",
+            params={"id": "eq.1", "select": "watchlist", "limit": "1"},
+        )
+        if isinstance(rows, list) and rows:
+            wl = rows[0].get("watchlist")
+            if isinstance(wl, list) and wl:
+                return wl
+        return None
+
     # --- mizan_price_triggers ---
     def list_active_price_triggers(self) -> list[dict[str, Any]]:
         all_rows: list[dict[str, Any]] = []

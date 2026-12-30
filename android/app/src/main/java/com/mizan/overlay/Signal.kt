@@ -22,13 +22,15 @@ data class TickerItem(
 
     companion object {
         fun fromJson(obj: JSONObject): TickerItem {
-            val sym = obj.optString("symbol", "XAUTUSDT")
-            val lbl = obj.optString("label", sym)
+            val sym = obj.optString("symbol", "XAUTUSDT").trim().uppercase().ifBlank { "XAUTUSDT" }
+            val lbl = obj.optString("label", sym).trim().uppercase().ifBlank { sym }
+            val rawType = obj.optString("asset_type", "stock").trim().lowercase()
+            val validType = if (rawType in setOf("gold", "material", "crypto", "stock")) rawType else "stock"
             return TickerItem(
                 symbol = sym,
                 label = lbl,
-                assetType = obj.optString("asset_type", "stock"),
-                name = obj.optString("name", lbl),
+                assetType = validType,
+                name = obj.optString("name", lbl).trim().ifBlank { lbl },
             )
         }
     }

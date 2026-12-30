@@ -44,12 +44,13 @@ class MainActivity : AppCompatActivity() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val supabaseClient = SupabaseClient()
+    private val authClient = SupabaseAuthClient()
     private val searchRepo = AssetSearchRepository()
     private lateinit var devicePrefs: DevicePrefs
     private lateinit var marketRepo: MarketDataRepository
 
     // Navigation
-    private var activeTab = 0 // 0=Chart, 1=Alerts, 2=Journal, 3=Settings
+    private var activeTab = 0 // 0=Chart, 1=Calc, 2=Alerts, 3=Journal, 4=Settings
     private lateinit var tabContainers: List<View>
     private lateinit var navButtons: List<TextView>
     private lateinit var bottomNavBar: LinearLayout
@@ -86,19 +87,50 @@ class MainActivity : AppCompatActivity() {
     private var currentTimeframe = "4H"
     private var currentSnapshot: ChartSnapshot? = null
 
-    // Tab 1: Price Alerts
+    // Tab 1: Profit Target Calculator
+    private lateinit var calcEntryInput: EditText
+    private lateinit var calcInvestedInput: EditText
+    private lateinit var calcProfitInput: EditText
+    private lateinit var calcBuyFeeInput: EditText
+    private lateinit var calcSellFeeInput: EditText
+    private lateinit var calcModeUsdBtn: TextView
+    private lateinit var calcModePctBtn: TextView
+    private lateinit var calcUseLiveBtn: TextView
+    private lateinit var calcFeeSummaryText: TextView
+    private lateinit var calcHeroPriceText: TextView
+    private lateinit var calcHeroSubText: TextView
+    private lateinit var calcBreakdownText: TextView
+    private lateinit var calcSetAlertBtn: Button
+    private var calcProfitMode: ProfitTargetMode = ProfitTargetMode.USDT
+    private var lastCalcResult: ProfitCalcResult? = null
+    private var calcAsset: TickerItem = WatchlistDefaults.items[0]
+    private var calcEntryEditGen: Long = 0L
+    private var calcProgrammaticEntryEdit: Boolean = false
+    private var calcQuoteJob: Job? = null
+
+    // Serialized coalescing cloud upload worker (prevents out-of-order overwrites)
+    private var cloudUploadJob: Job? = null
+    private var cloudUploadRequested: Boolean = false
+    private var cloudUploadNotifyToast: Boolean = false
+
+    // Tab 2: Price Alerts
     private lateinit var watcherStatusBadge: TextView
     private lateinit var triggersListContainer: LinearLayout
     private var allTriggers: List<PriceTrigger> = emptyList()
     private var liveQuoteMap: Map<String, Double> = emptyMap()
 
-    // Tab 2: Journal
+    // Tab 3: Journal
     private lateinit var statsText: TextView
     private lateinit var signalsListContainer: LinearLayout
     private var allSignals: List<Signal> = emptyList()
     private var activeJournalFilter = "ALL"
 
-    // Tab 3: Settings
+    // Tab 4: Settings
+    private lateinit var accountStatusText: TextView
+    private lateinit var accountSignInBtn: Button
+    private lateinit var accountSignUpBtn: Button
+    private lateinit var accountSyncBtn: Button
+    private lateinit var accountSignOutBtn: Button
     private lateinit var overlayPermStatus: TextView
     private lateinit var toggleOverlayBtn: Button
     private lateinit var toggleWatcherBtn: Button
@@ -109,26 +141,65 @@ class MainActivity : AppCompatActivity() {
         devicePrefs = DevicePrefs(this)
         marketRepo = MarketDataRepository { devicePrefs.finnhubApiKey }
 
-        val savedSym = devicePrefs.lastSelectedSymbol
-        currentTicker = devicePrefs.pinnedWatchlist.firstOrNull { it.symbol.equals(savedSym, true) }
+        val launchSym = intent?.getStringExtra(OverlayService.EXTRA_SYMBOL)?.trim()?.takeIf { it.isNotBlank() }
+        val savedSym = launchSym ?: devicePrefs.lastSelectedSymbol
+        val localMatch = devicePrefs.pinnedWatchlist.firstOrNull { it.symbol.equals(savedSym, true) }
+        currentTicker = localMatch
             ?: devicePrefs.pinnedWatchlist.firstOrNull()
             ?: WatchlistDefaults.items[0]
+        calcAsset = currentTicker
         currentTimeframe = defaultTimeframeFor(currentTicker)
 
         setContentView(buildRootUi())
         selectTab(0)
         rebuildWatchlistChips()
         loadChartFor(currentTicker, currentTimeframe)
+        if (launchSym != null && localMatch == null) {
+            scope.launch {
+                val found = withContext(Dispatchers.IO) {
+                    searchRepo.search(launchSym, "ALL").firstOrNull { it.symbol.equals(launchSym, true) }
+                }
+                if (found != null) {
+                    selectTab(0)
+                    selectAsset(found)
+                }
+            }
+        }
         loadTriggers(fetchQuotes = false)
         loadSignals()
         refreshSettingsUi()
+        if (devicePrefs.isSignedIn) {
+            syncAccountFromCloud(silent = true)
+        }
+
+        addOnNewIntentListener { incoming ->
+            setIntent(incoming)
+            val sym = incoming.getStringExtra(OverlayService.EXTRA_SYMBOL)?.trim()
+            if (!sym.isNullOrBlank()) {
+                val localMatch = devicePrefs.pinnedWatchlist.firstOrNull { it.symbol.equals(sym, true) }
+                if (localMatch != null) {
+                    selectTab(0)
+                    selectAsset(localMatch)
+                } else {
+                    scope.launch {
+                        val found = withContext(Dispatchers.IO) {
+                            searchRepo.search(sym, "ALL").firstOrNull { it.symbol.equals(sym, true) }
+                        }
+                        if (found != null) {
+                            selectTab(0)
+                            selectAsset(found)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     override fun onResume() {
         super.onResume()
         refreshSettingsUi()
-        loadTriggers(fetchQuotes = activeTab == 1)
-        if (activeTab == 2) loadSignals()
+        loadTriggers(fetchQuotes = activeTab == 2)
+        if (activeTab == 3) loadSignals()
     }
 
     override fun onDestroy() {
@@ -179,11 +250,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         val chartTab = buildChartTab()
+        val calcTab = buildCalcTab()
         val alertsTab = buildAlertsTab()
         val journalTab = buildJournalTab()
         val settingsTab = buildSettingsTab()
 
-        tabContainers = listOf(chartTab, alertsTab, journalTab, settingsTab)
+        tabContainers = listOf(chartTab, calcTab, alertsTab, journalTab, settingsTab)
         tabContainers.forEach { contentFrame.addView(it) }
 
         bottomNavBar = buildBottomNav()
@@ -213,15 +285,15 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        val labels = listOf("Chart", "Alerts", "Journal", "Settings")
+        val labels = listOf("Chart", "Calc", "Alerts", "Journal", "Settings")
         val buttons = mutableListOf<TextView>()
         labels.forEachIndexed { idx, title ->
             val tv = TextView(this).apply {
                 text = title
                 gravity = Gravity.CENTER
-                textSize = 12.5f
+                textSize = 11.5f
                 typeface = Typeface.DEFAULT_BOLD
-                setPadding(dp(4), dp(10), dp(4), dp(10))
+                setPadding(dp(2), dp(10), dp(2), dp(10))
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 setOnClickListener { selectTab(idx) }
             }
@@ -239,9 +311,13 @@ class MainActivity : AppCompatActivity() {
         }
         updateBottomNavStyles()
         when (index) {
-            1 -> loadTriggers(fetchQuotes = true)
-            2 -> loadSignals()
-            3 -> refreshSettingsUi()
+            1 -> {
+                calcUseLiveBtn.text = "Use ${currentTicker.label}"
+                recalculateProfitTarget()
+            }
+            2 -> loadTriggers(fetchQuotes = true)
+            3 -> loadSignals()
+            4 -> refreshSettingsUi()
         }
     }
 
@@ -249,6 +325,7 @@ class MainActivity : AppCompatActivity() {
         val activeTriggerCount = allTriggers.count { it.active }
         val titles = listOf(
             "Chart",
+            "Calc",
             if (activeTriggerCount > 0) "Alerts ($activeTriggerCount)" else "Alerts",
             "Journal",
             "Settings",
@@ -513,13 +590,17 @@ class MainActivity : AppCompatActivity() {
             ).apply { marginEnd = dp(6) }
             setOnClickListener { openMultiTriggerDialog(prefill = currentTicker) }
         }
-        pinWatchlistBtn = compactChip("Pin") {
+        pinWatchlistBtn = compactChip("Watch") {
+            val wasPinned = devicePrefs.isPinned(currentTicker.symbol)
+            if (!wasPinned && devicePrefs.pinnedWatchlist.size >= DevicePrefs.MAX_WISHLIST_SIZE) {
+                Toast.makeText(this, "Wishlist limit reached (${DevicePrefs.MAX_WISHLIST_SIZE} max)", Toast.LENGTH_SHORT).show()
+                return@compactChip
+            }
             val pinned = devicePrefs.togglePinned(currentTicker)
-            rebuildWatchlistChips()
-            updatePinButtonState()
+            onWishlistChanged()
             Toast.makeText(
                 this,
-                if (pinned) "Pinned ${currentTicker.label} to Watchlist" else "Removed ${currentTicker.label} from Watchlist",
+                if (pinned) "Added ${currentTicker.label} to Live Wishlist" else "Removed ${currentTicker.label} from Live Wishlist",
                 Toast.LENGTH_SHORT,
             ).show()
         }
@@ -774,6 +855,25 @@ class MainActivity : AppCompatActivity() {
 
     private fun rebuildWatchlistChips() {
         watchlistChipsRow.removeAllViews()
+        val manageChip = TextView(this).apply {
+            text = "✎ Wishlist (${devicePrefs.pinnedWatchlist.size})"
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(DesignTokens.PRIMARY)
+            background = DesignTokens.pillBg(
+                this@MainActivity,
+                DesignTokens.AMBER_BG,
+                DesignTokens.PRIMARY,
+            )
+            setPadding(dp(11), dp(6), dp(11), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(8) }
+            setOnClickListener { openWishlistManagerDialog() }
+        }
+        watchlistChipsRow.addView(manageChip)
+
         val list = devicePrefs.pinnedWatchlist
         for (item in list) {
             val active = item.symbol.equals(currentTicker.symbol, true)
@@ -814,7 +914,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updatePinButtonState() {
         val pinned = devicePrefs.isPinned(currentTicker.symbol)
-        pinWatchlistBtn.text = if (pinned) "Pinned" else "Pin"
+        pinWatchlistBtn.text = if (pinned) "★ Watched" else "☆ Watch"
         pinWatchlistBtn.setTextColor(if (pinned) DesignTokens.PRIMARY else DesignTokens.TEXT_PRIMARY)
     }
 
@@ -822,8 +922,288 @@ class MainActivity : AppCompatActivity() {
         currentTicker = item
         devicePrefs.lastSelectedSymbol = item.symbol
         currentTimeframe = defaultTimeframeFor(item)
+        if (::calcUseLiveBtn.isInitialized) {
+            calcUseLiveBtn.text = "Use ${item.label}"
+            if (calcEntryInput.text.isNullOrBlank()) {
+                calcAsset = item
+                calcSetAlertBtn.text = "+ Set Price Alert (${calcAsset.label})"
+            }
+        }
         rebuildWatchlistChips()
         loadChartFor(item, currentTimeframe)
+    }
+
+    /** Called whenever the user adds, removes, or resets wishlist assets. */
+    private fun onWishlistChanged(syncCloud: Boolean = true, notifyToast: Boolean = false) {
+        rebuildWatchlistChips()
+        updatePinButtonState()
+        refreshSettingsUi()
+
+        if (OverlayService.isRunning) {
+            try {
+                startService(Intent(this, OverlayService::class.java).apply {
+                    action = OverlayService.ACTION_REFRESH_WATCHLIST
+                })
+            } catch (_: Exception) {
+            }
+        }
+
+        if (syncCloud) {
+            scheduleCloudUpload(notifyToast = notifyToast)
+        }
+    }
+
+    /**
+     * Single serialized coalescing uploader: ensures rapid wishlist/key edits upload in strict
+     * mutation order and always converge to the newest local snapshot.
+     */
+    private fun scheduleCloudUpload(notifyToast: Boolean = false) {
+        cloudUploadRequested = true
+        if (notifyToast) cloudUploadNotifyToast = true
+        if (cloudUploadJob?.isActive == true) return
+
+        cloudUploadJob = scope.launch {
+            while (cloudUploadRequested) {
+                cloudUploadRequested = false
+                val shouldToast = cloudUploadNotifyToast
+                cloudUploadNotifyToast = false
+
+                val targetRev = devicePrefs.localProfileRevision
+                val items = devicePrefs.pinnedWatchlist
+                val ownerToken = devicePrefs.ownerToken
+                val finnhubKey = devicePrefs.finnhubApiKey
+                val startAuthGen = devicePrefs.authGeneration
+
+                val uploadError = withContext(Dispatchers.IO) {
+                    var err: Exception? = null
+                    if (ownerToken.isNotBlank() && supabaseClient.isConfigured) {
+                        try {
+                            supabaseClient.updateWatchlist(items, ownerToken)
+                        } catch (e: Exception) {
+                            err = e
+                        }
+                    }
+                    if (devicePrefs.isSignedIn && authClient.isConfigured) {
+                        try {
+                            val pair = authClient.ensureFreshSessionWithGeneration(devicePrefs)
+                            if (pair != null && pair.second == startAuthGen) {
+                                authClient.upsertProfile(
+                                    pair.first,
+                                    CloudProfile(
+                                        wishlist = items,
+                                        ownerToken = ownerToken,
+                                        finnhubApiKey = finnhubKey,
+                                    ),
+                                )
+                                val syncedLabel = java.time.Instant.now().toString().take(19).replace("T", " ") + " UTC"
+                                if (devicePrefs.authGeneration == startAuthGen) {
+                                    devicePrefs.markProfileSynced(targetRev, syncedLabel)
+                                }
+                            }
+                        } catch (e: Exception) {
+                            err = e
+                        }
+                    }
+                    err
+                }
+
+                refreshSettingsUi()
+                if (shouldToast) {
+                    if (uploadError == null) {
+                        Toast.makeText(this@MainActivity, "Synced keys & wishlist to your account", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Saved locally — cloud sync failed: ${uploadError.message}",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun openWishlistManagerDialog() {
+        val scroll = ScrollView(this)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(8))
+        }
+
+        val headerText = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(DesignTokens.TEXT_MUTED_STRONG)
+            setPadding(0, 0, 0, dp(8))
+        }
+
+        val searchBox = EditText(this).apply {
+            hint = "Add asset: search BTC, SOL, XAUT, SILVER, NVDA, AAPL…"
+            isSingleLine = true
+        }
+        val searchMatchesContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(4), 0, dp(8))
+        }
+
+        val currentListHeader = TextView(this).apply {
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(DesignTokens.PRIMARY)
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        val currentListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        lateinit var renderCurrentList: () -> Unit
+        lateinit var renderSearchMatches: (String) -> Unit
+
+        renderCurrentList = {
+            val list = devicePrefs.pinnedWatchlist
+            headerText.text = "The floating overlay & scanner watch all assets in your wishlist simultaneously."
+            currentListHeader.text = "Watching Now (${list.size})"
+            currentListContainer.removeAllViews()
+            list.forEach { item ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    background = DesignTokens.roundedBg(this@MainActivity, DesignTokens.CANVAS_DARK, DesignTokens.HAIRLINE, 8)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { bottomMargin = dp(5) }
+                }
+                val col = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                col.addView(TextView(this).apply {
+                    text = "${item.label}  (${item.symbol})"
+                    textSize = 13f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(DesignTokens.TEXT_STRONG)
+                })
+                col.addView(TextView(this).apply {
+                    text = "${item.categoryTag()} • ${item.name}"
+                    textSize = 11f
+                    setTextColor(DesignTokens.TEXT_MUTED_STRONG)
+                })
+                val removeBtn = TextView(this).apply {
+                    text = if (list.size > 1) "Remove" else "Keep ≥1"
+                    textSize = 11.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(if (list.size > 1) DesignTokens.TRADING_DOWN else DesignTokens.TEXT_MUTED)
+                    setPadding(dp(8), dp(4), dp(4), dp(4))
+                    setOnClickListener {
+                        if (devicePrefs.removeFromWishlist(item.symbol)) {
+                            onWishlistChanged()
+                            renderCurrentList()
+                            renderSearchMatches(searchBox.text.toString())
+                        } else {
+                            Toast.makeText(this@MainActivity, "Add another asset first before removing the last one", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+                row.addView(col)
+                row.addView(removeBtn)
+                currentListContainer.addView(row)
+            }
+        }
+
+        var dlgSearchJob: Job? = null
+        renderSearchMatches = { q ->
+            dlgSearchJob?.cancel()
+            dlgSearchJob = scope.launch {
+                if (q.isNotBlank()) delay(180L)
+                val hits = withContext(Dispatchers.IO) {
+                    if (q.isBlank()) searchRepo.popularByCategory("ALL").take(6)
+                    else searchRepo.search(q, "ALL").take(8)
+                }
+                searchMatchesContainer.removeAllViews()
+                hits.forEach { item ->
+                    val already = devicePrefs.isPinned(item.symbol)
+                    val row = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(8), dp(6), dp(8), dp(6))
+                        background = DesignTokens.roundedBg(
+                            this@MainActivity,
+                            DesignTokens.SURFACE_CARD,
+                            if (already) DesignTokens.TRADING_UP else DesignTokens.HAIRLINE,
+                            8,
+                        )
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        ).apply { bottomMargin = dp(4) }
+                        setOnClickListener {
+                            if (already) {
+                                if (devicePrefs.removeFromWishlist(item.symbol)) {
+                                    onWishlistChanged()
+                                    renderCurrentList()
+                                    renderSearchMatches(searchBox.text.toString())
+                                }
+                            } else {
+                                if (devicePrefs.addToWishlist(item)) {
+                                    onWishlistChanged()
+                                    renderCurrentList()
+                                    renderSearchMatches(searchBox.text.toString())
+                                } else {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "Wishlist limit reached (${DevicePrefs.MAX_WISHLIST_SIZE} max)",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            }
+                        }
+                    }
+                    row.addView(TextView(this@MainActivity).apply {
+                        text = "${item.label} (${item.symbol}) • ${item.categoryTag()}"
+                        textSize = 12f
+                        setTextColor(DesignTokens.TEXT_PRIMARY)
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    row.addView(TextView(this@MainActivity).apply {
+                        text = if (already) "✓ Watching" else "+ Add"
+                        textSize = 11.5f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setTextColor(if (already) DesignTokens.TRADING_UP else DesignTokens.PRIMARY)
+                    })
+                    searchMatchesContainer.addView(row)
+                }
+            }
+        }
+
+        searchBox.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                renderSearchMatches(s?.toString() ?: "")
+            }
+        })
+
+        renderCurrentList()
+        renderSearchMatches("")
+
+        box.addView(headerText)
+        box.addView(searchBox)
+        box.addView(searchMatchesContainer)
+        box.addView(currentListHeader)
+        box.addView(currentListContainer)
+        scroll.addView(box)
+
+        AlertDialog.Builder(this)
+            .setTitle("Live Wishlist Manager")
+            .setView(scroll)
+            .setPositiveButton("Done", null)
+            .setNeutralButton("Reset Defaults") { _, _ ->
+                devicePrefs.resetDefaultWishlist()
+                onWishlistChanged()
+                Toast.makeText(this, "Default wishlist restored", Toast.LENGTH_SHORT).show()
+            }
+            .show()
     }
 
     private fun loadChartFor(item: TickerItem, timeframe: String) {
@@ -1015,7 +1395,428 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // TAB 1: MULTI-ASSET PRICE TRIGGERS (UP / DOWN / TOUCH)
+    // TAB 1: FEE-AWARE TARGET SELL PRICE CALCULATOR
+    // =========================================================================
+
+    private fun buildCalcTab(): View {
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(DesignTokens.CANVAS_DARK)
+            isFillViewport = true
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(14), dp(12), dp(24))
+        }
+
+        root.addView(TextView(this).apply {
+            text = "Profit Target Calculator"
+            textSize = 20f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(DesignTokens.TEXT_STRONG)
+        })
+        root.addView(TextView(this).apply {
+            text = "Exact sell price to pocket your full net profit after both buy & sell fees"
+            textSize = 11.5f
+            setTextColor(DesignTokens.TEXT_MUTED_STRONG)
+            setPadding(0, dp(2), 0, dp(12))
+        })
+
+        val recalcWatcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) = recalculateProfitTarget()
+        }
+
+        fun styledDecimalInput(hintText: String, initial: String = ""): EditText = EditText(this).apply {
+            hint = hintText
+            setText(initial)
+            setHintTextColor(DesignTokens.TEXT_MUTED)
+            setTextColor(DesignTokens.TEXT_STRONG)
+            textSize = 15f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            isSingleLine = true
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = DesignTokens.roundedBg(this@MainActivity, DesignTokens.CANVAS_DARK, DesignTokens.HAIRLINE, 8)
+            addTextChangedListener(recalcWatcher)
+        }
+
+        fun fieldLabel(text: String): TextView = TextView(this).apply {
+            this.text = text
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(DesignTokens.TEXT_MUTED_STRONG)
+            setPadding(dp(2), dp(8), dp(2), dp(4))
+        }
+
+        // --- Inputs Card ---
+        val inputCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = DesignTokens.roundedBg(this@MainActivity, DesignTokens.SURFACE_CARD, DesignTokens.HAIRLINE, 12)
+            setPadding(dp(14), dp(10), dp(14), dp(14))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(12) }
+        }
+
+        // Entry Price + Use Live Chart Price quick-fill
+        val entryLabelRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        entryLabelRow.addView(TextView(this).apply {
+            text = "Entry Price (USDT)"
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(DesignTokens.TEXT_MUTED_STRONG)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        calcUseLiveBtn = TextView(this).apply {
+            text = "Use ${currentTicker.label}"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(DesignTokens.PRIMARY)
+            background = DesignTokens.roundedBg(this@MainActivity, DesignTokens.AMBER_BG, DesignTokens.PRIMARY, 6)
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            setOnClickListener { fillCalcEntryFromLiveChart() }
+        }
+        entryLabelRow.addView(calcUseLiveBtn)
+        inputCard.addView(entryLabelRow)
+
+        calcEntryInput = styledDecimalInput("e.g. 111.00")
+        calcEntryInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (!calcProgrammaticEntryEdit) {
+                    calcEntryEditGen++
+                    calcQuoteJob?.cancel()
+                }
+            }
+        })
+        inputCard.addView(calcEntryInput)
+
+        // Invested Amount
+        inputCard.addView(fieldLabel("Amount Invested (USDT)"))
+        calcInvestedInput = styledDecimalInput("e.g. 100.00")
+        inputCard.addView(calcInvestedInput)
+
+        // Desired Profit + USDT ($) / % toggle (USDT default)
+        val profitHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(4))
+        }
+        profitHeaderRow.addView(TextView(this).apply {
+            text = "Desired Net Profit"
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(DesignTokens.TEXT_MUTED_STRONG)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        calcModeUsdBtn = TextView(this).apply {
+            text = "USDT ($)"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(6) }
+            setOnClickListener { setCalcProfitMode(ProfitTargetMode.USDT) }
+        }
+        calcModePctBtn = TextView(this).apply {
+            text = "Percent (%)"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setOnClickListener { setCalcProfitMode(ProfitTargetMode.PERCENT) }
+        }
+        profitHeaderRow.addView(calcModeUsdBtn)
+        profitHeaderRow.addView(calcModePctBtn)
+        inputCard.addView(profitHeaderRow)
+
+        calcProfitInput = styledDecimalInput("e.g. 1.00 (exact USDT net profit)")
+        inputCard.addView(calcProfitInput)
+
+        // Buy Fee % + Sell Fee % (default 0.1% + 0.1% = 0.2% round-trip)
+        inputCard.addView(fieldLabel("Exchange Fees (Buy + Sell)"))
+        val feeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val buyFeeCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        buyFeeCol.addView(TextView(this).apply {
+            text = "Buy Fee (%)"
+            textSize = 10.5f
+            setTextColor(DesignTokens.TEXT_MUTED)
+            setPadding(dp(2), 0, 0, dp(3))
+        })
+        calcBuyFeeInput = styledDecimalInput("0.1", "0.1")
+        buyFeeCol.addView(calcBuyFeeInput)
+
+        val sellFeeCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        sellFeeCol.addView(TextView(this).apply {
+            text = "Sell Fee (%)"
+            textSize = 10.5f
+            setTextColor(DesignTokens.TEXT_MUTED)
+            setPadding(dp(2), 0, 0, dp(3))
+        })
+        calcSellFeeInput = styledDecimalInput("0.1", "0.1")
+        sellFeeCol.addView(calcSellFeeInput)
+
+        feeRow.addView(buyFeeCol)
+        feeRow.addView(sellFeeCol)
+        inputCard.addView(feeRow)
+
+        calcFeeSummaryText = TextView(this).apply {
+            text = "Round-Trip Fee: 0.20% (0.10% Buy + 0.10% Sell)"
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextColor(DesignTokens.PRIMARY)
+            setPadding(dp(2), dp(6), dp(2), dp(6))
+        }
+        inputCard.addView(calcFeeSummaryText)
+
+        // Quick fee presets
+        val presetScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val presetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val presets = listOf(
+            "Spot 0.1%×2 (0.2%)" to (0.1 to 0.1),
+            "BNB 0.075%×2" to (0.075 to 0.075),
+            "Maker 0.05%×2" to (0.05 to 0.05),
+            "0% Fee" to (0.0 to 0.0),
+        )
+        presets.forEach { (label, pair) ->
+            presetRow.addView(compactChip(label) {
+                calcBuyFeeInput.setText(pair.first.toString())
+                calcSellFeeInput.setText(pair.second.toString())
+            })
+        }
+        presetScroll.addView(presetRow)
+        inputCard.addView(presetScroll)
+        root.addView(inputCard)
+
+        // --- Hero Output Card ---
+        val resultCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = DesignTokens.roundedBg(this@MainActivity, DesignTokens.SURFACE_CARD, DesignTokens.TRADING_UP, 12)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+        }
+        resultCard.addView(TextView(this).apply {
+            text = "TARGET SELL PRICE (AFTER ALL FEES)"
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(DesignTokens.TEXT_MUTED_STRONG)
+        })
+        calcHeroPriceText = TextView(this).apply {
+            text = "$—"
+            textSize = 28f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(DesignTokens.TRADING_UP)
+            setPadding(0, dp(4), 0, dp(2))
+        }
+        resultCard.addView(calcHeroPriceText)
+
+        calcHeroSubText = TextView(this).apply {
+            text = "Enter entry price, invested USDT & desired profit above"
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(DesignTokens.TEXT_MUTED_STRONG)
+            setPadding(0, 0, 0, dp(10))
+        }
+        resultCard.addView(calcHeroSubText)
+
+        calcBreakdownText = TextView(this).apply {
+            text = "Fee-aware breakdown will appear here."
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(DesignTokens.TEXT_PRIMARY)
+            setLineSpacing(dp(3).toFloat(), 1f)
+            background = DesignTokens.roundedBg(this@MainActivity, DesignTokens.CANVAS_DARK, DesignTokens.HAIRLINE, 8)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(12) }
+        }
+        resultCard.addView(calcBreakdownText)
+
+        val calcActionsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        calcSetAlertBtn = primaryBtn("+ Set Price Alert (${calcAsset.label})", 1.5f) {
+            val res = lastCalcResult
+            if (res == null) {
+                Toast.makeText(this, "Enter valid numbers first to calculate a target price", Toast.LENGTH_SHORT).show()
+                return@primaryBtn
+            }
+            openMultiTriggerDialog(
+                prefill = calcAsset,
+                prefillTargetPriceStr = ProfitCalculator.formatTargetPrice(res.targetSellPriceDecimal, withGrouping = false),
+                prefillDirection = "UP",
+                prefillNote = "Sell target (+$${ProfitCalculator.formatUsd(res.netProfitUsd)} net)",
+            )
+        }
+        calcActionsRow.addView(calcSetAlertBtn)
+        calcActionsRow.addView(secondaryBtn("Clear", 0.65f, last = true) {
+            calcQuoteJob?.cancel()
+            calcEntryEditGen++
+            calcAsset = currentTicker
+            calcSetAlertBtn.text = "+ Set Price Alert (${calcAsset.label})"
+            calcEntryInput.setText("")
+            calcInvestedInput.setText("")
+            calcProfitInput.setText("")
+            calcBuyFeeInput.setText(ProfitCalculator.DEFAULT_BUY_FEE_PCT.toString())
+            calcSellFeeInput.setText(ProfitCalculator.DEFAULT_SELL_FEE_PCT.toString())
+            recalculateProfitTarget()
+        })
+        resultCard.addView(calcActionsRow)
+
+        root.addView(resultCard)
+        scroll.addView(root)
+        setCalcProfitMode(ProfitTargetMode.USDT)
+        return scroll
+    }
+
+    private fun setCalcProfitMode(mode: ProfitTargetMode) {
+        calcProfitMode = mode
+        val isUsd = mode == ProfitTargetMode.USDT
+        calcModeUsdBtn.setTextColor(if (isUsd) DesignTokens.ON_PRIMARY else DesignTokens.TEXT_MUTED_STRONG)
+        calcModeUsdBtn.background = DesignTokens.pillBg(
+            this,
+            if (isUsd) DesignTokens.PRIMARY else DesignTokens.SURFACE_ELEVATED,
+            if (isUsd) DesignTokens.PRIMARY else DesignTokens.HAIRLINE,
+        )
+        calcModePctBtn.setTextColor(if (!isUsd) DesignTokens.ON_PRIMARY else DesignTokens.TEXT_MUTED_STRONG)
+        calcModePctBtn.background = DesignTokens.pillBg(
+            this,
+            if (!isUsd) DesignTokens.PRIMARY else DesignTokens.SURFACE_ELEVATED,
+            if (!isUsd) DesignTokens.PRIMARY else DesignTokens.HAIRLINE,
+        )
+        calcProfitInput.hint = if (isUsd) {
+            "e.g. 1.00 (exact USDT net profit)"
+        } else {
+            "e.g. 5.0 (exact % net profit)"
+        }
+        recalculateProfitTarget()
+    }
+
+    private fun fillCalcEntryFromLiveChart() {
+        calcQuoteJob?.cancel()
+        val target = currentTicker
+        calcAsset = target
+        calcSetAlertBtn.text = "+ Set Price Alert (${calcAsset.label})"
+
+        val snap = currentSnapshot
+        if (snap != null && snap.ticker.symbol.equals(target.symbol, true) && snap.livePrice != null) {
+            calcProgrammaticEntryEdit = true
+            calcEntryInput.setText(formatPrice(snap.livePrice).replace(",", ""))
+            calcProgrammaticEntryEdit = false
+            calcEntryEditGen++
+            Toast.makeText(this, "Filled ${target.label} live price", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val capturedEditGen = calcEntryEditGen
+        Toast.makeText(this, "Fetching ${target.label} live price…", Toast.LENGTH_SHORT).show()
+        calcQuoteJob = scope.launch(Dispatchers.IO) {
+            val live = marketRepo.fetchSpotPrice(target)
+            withContext(Dispatchers.Main) {
+                if (!currentTicker.symbol.equals(target.symbol, true) || calcEntryEditGen != capturedEditGen) {
+                    return@withContext
+                }
+                if (live != null) {
+                    calcAsset = target
+                    calcSetAlertBtn.text = "+ Set Price Alert (${calcAsset.label})"
+                    calcProgrammaticEntryEdit = true
+                    calcEntryInput.setText(formatPrice(live).replace(",", ""))
+                    calcProgrammaticEntryEdit = false
+                    calcEntryEditGen++
+                } else {
+                    Toast.makeText(this@MainActivity, "Could not fetch live quote for ${target.label}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun recalculateProfitTarget() {
+        if (!::calcEntryInput.isInitialized) return
+        val entry = calcEntryInput.text.toString().trim().replace(",", "").toDoubleOrNull()
+        val invested = calcInvestedInput.text.toString().trim().replace(",", "").toDoubleOrNull()
+        val desired = calcProfitInput.text.toString().trim().replace(",", "").toDoubleOrNull()
+        val buyFee = calcBuyFeeInput.text.toString().trim().replace(",", "").toDoubleOrNull()
+            ?: ProfitCalculator.DEFAULT_BUY_FEE_PCT
+        val sellFee = calcSellFeeInput.text.toString().trim().replace(",", "").toDoubleOrNull()
+            ?: ProfitCalculator.DEFAULT_SELL_FEE_PCT
+
+        calcFeeSummaryText.text = String.format(
+            Locale.US,
+            "Round-Trip Fee: %.3f%% (%.3f%% Buy + %.3f%% Sell)",
+            buyFee + sellFee,
+            buyFee,
+            sellFee,
+        )
+
+        if (entry == null || invested == null || desired == null) {
+            lastCalcResult = null
+            calcHeroPriceText.text = "$—"
+            calcHeroSubText.text = "Enter entry price, invested USDT & desired profit above"
+            calcBreakdownText.text = "Exact spot compounding accounts for both buy & sell fees so you never end up short (e.g. $0.999 instead of $1.00)."
+            return
+        }
+
+        val res = ProfitCalculator.calculate(
+            entryPrice = entry,
+            investedUsd = invested,
+            desiredProfit = desired,
+            mode = calcProfitMode,
+            buyFeePct = buyFee,
+            sellFeePct = sellFee,
+        )
+        lastCalcResult = res
+
+        if (res == null) {
+            calcHeroPriceText.text = "Invalid"
+            calcHeroSubText.text = "Prices & invested amount must be > 0; fees must be 0–99.9%"
+            calcBreakdownText.text = "Check your inputs and try again."
+            return
+        }
+
+        calcHeroPriceText.text = "$${ProfitCalculator.formatTargetPrice(res.targetSellPriceDecimal, withGrouping = true)}"
+        calcHeroSubText.text = String.format(
+            Locale.US,
+            "Move needed: +%.2f%%  •  Breakeven: $%s",
+            res.priceChangePct,
+            ProfitCalculator.formatTargetPrice(res.breakevenPriceDecimal, withGrouping = true),
+        )
+        calcBreakdownText.text = buildString {
+            appendLine(String.format(Locale.US, "Net Qty Bought:   %.6f units", res.qtyNetBought))
+            appendLine(String.format(Locale.US, "Buy Fee (%.2f%%):   -$%s", res.buyFeePct, ProfitCalculator.formatUsd(res.buyFeeUsd)))
+            appendLine(String.format(Locale.US, "Sell Fee (%.2f%%):  -$%s", res.sellFeePct, ProfitCalculator.formatUsd(res.sellFeeUsd)))
+            appendLine(String.format(Locale.US, "Total Fees:       -$%s (%.2f%%)", ProfitCalculator.formatUsd(res.totalFeesUsd), res.totalFeePctDisplay))
+            appendLine(String.format(Locale.US, "Gross Sale Value: $%s", ProfitCalculator.formatUsd(res.grossProceedsUsd)))
+            appendLine(String.format(Locale.US, "Net Payout:       $%s", ProfitCalculator.formatUsd(res.netProceedsUsd)))
+            append(
+                String.format(
+                    Locale.US,
+                    "Guaranteed Net:   +$%s (+%.2f%%)",
+                    ProfitCalculator.formatUsd(res.netProfitUsd),
+                    res.netProfitPct,
+                ),
+            )
+        }
+    }
+
+    // =========================================================================
+    // TAB 2: MULTI-ASSET PRICE TRIGGERS (UP / DOWN / TOUCH)
     // =========================================================================
 
     private fun buildAlertsTab(): View {
@@ -1257,7 +2058,12 @@ class MainActivity : AppCompatActivity() {
      * Multi-asset batch trigger creator:
      * Users can queue one or multiple triggers across different stocks, crypto, and materials at once.
      */
-    private fun openMultiTriggerDialog(prefill: TickerItem) {
+    private fun openMultiTriggerDialog(
+        prefill: TickerItem,
+        prefillTargetPriceStr: String? = null,
+        prefillDirection: String? = null,
+        prefillNote: String = "",
+    ) {
         val scroll = ScrollView(this)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1295,9 +2101,13 @@ class MainActivity : AppCompatActivity() {
         val priceInput = EditText(this).apply {
             hint = "Target Price USD (e.g. 150.00)"
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-            currentSnapshot?.takeIf { it.ticker.symbol.equals(prefill.symbol, true) }?.livePrice?.let {
+            val initialText = prefillTargetPriceStr
+                ?: currentSnapshot?.takeIf { it.ticker.symbol.equals(prefill.symbol, true) }?.livePrice?.let {
+                    formatPrice(it).replace(",", "")
+                }
+            initialText?.let {
                 programmaticPriceUpdate = true
-                setText(formatPrice(it).replace(",", ""))
+                setText(it)
                 programmaticPriceUpdate = false
             }
             addTextChangedListener(object : TextWatcher {
@@ -1313,10 +2123,13 @@ class MainActivity : AppCompatActivity() {
         val dirCodes = listOf("TOUCH", "UP", "DOWN")
         val dirSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, dirOptions)
+            val preIdx = dirCodes.indexOf(prefillDirection?.uppercase())
+            if (preIdx >= 0) setSelection(preIdx)
         }
 
         val noteInput = EditText(this).apply {
             hint = "Optional note (e.g. breakout level, buy zone)"
+            setText(prefillNote)
             isSingleLine = true
         }
 
@@ -1886,7 +2699,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // TAB 3: SETTINGS (PERMISSIONS, FLOATING CHAT HEAD, WATCHER, KEYS)
+    // TAB 4: SETTINGS (ACCOUNT SYNC, PERMISSIONS, FLOATING OVERLAY, KEYS)
     // =========================================================================
 
     private fun buildSettingsTab(): View {
@@ -1900,13 +2713,65 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "Settings & Overlay"
+            text = "Settings & Cloud Sync"
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(DesignTokens.TEXT_STRONG)
             setPadding(0, 0, 0, dp(10))
         })
 
+        // --- Account & Cloud Sync Card ---
+        val accountCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = DesignTokens.roundedBg(this@MainActivity, DesignTokens.SURFACE_CARD, DesignTokens.HAIRLINE, 12)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(12) }
+        }
+        accountCard.addView(TextView(this).apply {
+            text = "Mizan Account (Cloud Backup)"
+            textSize = 14.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(DesignTokens.TEXT_STRONG)
+            setPadding(0, 0, 0, dp(4))
+        })
+        accountStatusText = TextView(this).apply {
+            textSize = 12f
+            setTextColor(DesignTokens.TEXT_MUTED_STRONG)
+            setPadding(0, 0, 0, dp(10))
+        }
+        accountCard.addView(accountStatusText)
+
+        val authOutRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        accountSignInBtn = primaryBtn("Sign In", 1f) { openAuthDialog(isSignUp = false) }
+        accountSignUpBtn = secondaryBtn("Create Account", 1f, last = true) { openAuthDialog(isSignUp = true) }
+        authOutRow.addView(accountSignInBtn)
+        authOutRow.addView(accountSignUpBtn)
+        accountCard.addView(authOutRow)
+
+        val authInRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        accountSyncBtn = primaryBtn("Sync Now", 1.2f) { syncAccountNow() }
+        accountSignOutBtn = secondaryBtn("Sign Out", 0.8f, last = true) { signOutAccount() }
+        authInRow.addView(accountSyncBtn)
+        authInRow.addView(accountSignOutBtn)
+        accountCard.addView(authInRow)
+
+        accountCard.addView(secondaryBtn("✎ Manage Live Wishlist", 0f, last = true) {
+            openWishlistManagerDialog()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(10) }
+        })
+        root.addView(accountCard)
+
+        // --- Overlay, Watcher & Permissions Card ---
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = DesignTokens.roundedBg(this@MainActivity, DesignTokens.SURFACE_CARD, DesignTokens.HAIRLINE, 12)
@@ -1995,12 +2860,36 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshSettingsUi() {
+        val signedIn = devicePrefs.isSignedIn
+        val wlCount = devicePrefs.pinnedWatchlist.size
+        if (::accountStatusText.isInitialized) {
+            if (signedIn) {
+                val syncedAt = devicePrefs.lastCloudSyncAt.ifBlank { "Ready" }
+                accountStatusText.text =
+                    "Signed in: ${devicePrefs.authEmail}\n" +
+                    "Backed up: $wlCount wishlist asset(s) + Device Keys • Last sync: $syncedAt"
+                accountStatusText.setTextColor(DesignTokens.TRADING_UP)
+                accountSignInBtn.visibility = View.GONE
+                accountSignUpBtn.visibility = View.GONE
+                accountSyncBtn.visibility = View.VISIBLE
+                accountSignOutBtn.visibility = View.VISIBLE
+            } else {
+                accountStatusText.text =
+                    "Not signed in. Sign in with Email & Password to save your Wishlist, Owner Token, and Finnhub key privately online."
+                accountStatusText.setTextColor(DesignTokens.TEXT_MUTED_STRONG)
+                accountSignInBtn.visibility = View.VISIBLE
+                accountSignUpBtn.visibility = View.VISIBLE
+                accountSyncBtn.visibility = View.GONE
+                accountSignOutBtn.visibility = View.GONE
+            }
+        }
+
         val hasOverlay = Settings.canDrawOverlays(this)
         val hasNotif = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         val hasOwner = devicePrefs.ownerToken.isNotBlank()
         overlayPermStatus.text =
-            "Overlay: ${if (hasOverlay) "OK" else "REQ"} • Notif: ${if (hasNotif) "OK" else "REQ"}\n" +
+            "Overlay: ${if (hasOverlay) "OK" else "REQ"} • Notif: ${if (hasNotif) "OK" else "REQ"} • Wishlist: $wlCount\n" +
             "Owner Key: ${if (hasOwner) "SET" else "NOT SET"} • Head: ${if (OverlayService.isBubbleVisible) "ON" else "OFF"} • Watch: ${if (OverlayService.isWatcherEnabled) "ON" else "OFF"}"
         toggleOverlayBtn.text = if (OverlayService.isBubbleVisible) "Stop Floating Chat Head" else "Start Floating Chat Head"
         toggleWatcherBtn.text = if (OverlayService.isWatcherEnabled) "Stop Background Price Watcher" else "Start Background Price Watcher"
@@ -2011,7 +2900,212 @@ class MainActivity : AppCompatActivity() {
         renderTriggersList()
     }
 
+    private fun openAuthDialog(isSignUp: Boolean) {
+        if (!authClient.isConfigured) {
+            Toast.makeText(this, "Supabase URL/Key not configured in this build", Toast.LENGTH_LONG).show()
+            return
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val emailInput = EditText(this).apply {
+            hint = "Email address"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+            isSingleLine = true
+            setText(devicePrefs.authEmail)
+        }
+        val passwordInput = EditText(this).apply {
+            hint = if (isSignUp) "Password (min 6 characters)" else "Password"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSingleLine = true
+        }
+        box.addView(TextView(this).apply {
+            text = if (isSignUp) {
+                "Creates a private Mizan account on Supabase to back up your wishlist and device keys."
+            } else {
+                "Sign in to restore your saved wishlist, Owner Token, and Finnhub key."
+            }
+            textSize = 12f
+            setPadding(0, 0, 0, dp(8))
+        })
+        box.addView(emailInput)
+        box.addView(passwordInput)
+
+        AlertDialog.Builder(this)
+            .setTitle(if (isSignUp) "Create Mizan Account" else "Sign In to Mizan")
+            .setView(box)
+            .setPositiveButton(if (isSignUp) "Create Account" else "Sign In") { _, _ ->
+                val email = emailInput.text.toString().trim()
+                val pass = passwordInput.text.toString()
+                if (!email.contains("@") || pass.length < 6) {
+                    Toast.makeText(this, "Enter a valid email and password (6+ chars)", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                Toast.makeText(this, if (isSignUp) "Creating account…" else "Signing in…", Toast.LENGTH_SHORT).show()
+                scope.launch(Dispatchers.IO) {
+                    val outcome = try {
+                        if (isSignUp) {
+                            Result.success(authClient.signUp(email, pass))
+                        } else {
+                            Result.success(SignUpOutcome.SignedIn(authClient.signIn(email, pass)))
+                        }
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    }
+                    withContext(Dispatchers.Main) {
+                        outcome.onSuccess { res ->
+                            when (res) {
+                                is SignUpOutcome.NeedsEmailConfirmation -> {
+                                    AlertDialog.Builder(this@MainActivity)
+                                        .setTitle("Confirm Your Email")
+                                        .setMessage("Account created for ${res.email}. Open the confirmation email sent by Supabase, then tap Sign In.")
+                                        .setPositiveButton("OK", null)
+                                        .show()
+                                }
+                                is SignUpOutcome.SignedIn -> {
+                                    devicePrefs.saveAuthSession(res.session)
+                                    refreshSettingsUi()
+                                    syncAccountFromCloud(silent = false)
+                                }
+                            }
+                        }.onFailure { err ->
+                            Toast.makeText(this@MainActivity, err.message ?: "Auth failed", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /**
+     * Pulls profile from cloud if no local unsynced changes are pending; otherwise pushes local
+     * pending changes first. Strictly guarded by authGeneration & localProfileRevision so a late
+     * response can never overwrite a sign-out, different account, or newer local edit.
+     */
+    private fun syncAccountFromCloud(silent: Boolean) {
+        val startAuthGen = devicePrefs.authGeneration
+        val startLocalRev = devicePrefs.localProfileRevision
+        val hasPendingLocal = devicePrefs.hasPendingCloudUpload
+
+        scope.launch(Dispatchers.IO) {
+            val result = try {
+                val pair = authClient.ensureFreshSessionWithGeneration(devicePrefs)
+                    ?: return@launch
+                val (session, sessionGen) = pair
+                if (sessionGen != startAuthGen) return@launch
+
+                val nowLabel = java.time.Instant.now().toString().take(19).replace("T", " ") + " UTC"
+
+                if (hasPendingLocal) {
+                    // Local offline edits have not reached the cloud yet — upload them instead of clobbering.
+                    val items = devicePrefs.pinnedWatchlist
+                    val owner = devicePrefs.ownerToken
+                    val finnhub = devicePrefs.finnhubApiKey
+                    authClient.upsertProfile(session, CloudProfile(items, owner, finnhub))
+                    if (owner.isNotBlank() && supabaseClient.isConfigured) {
+                        try {
+                            supabaseClient.updateWatchlist(items, owner)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    if (devicePrefs.authGeneration == startAuthGen) {
+                        devicePrefs.markProfileSynced(startLocalRev, nowLabel)
+                    }
+                    Result.success("Uploaded pending local wishlist & keys to your account")
+                } else {
+                    val remote = authClient.fetchProfile(session)
+                    if (devicePrefs.authGeneration != startAuthGen) return@launch
+                    if (remote != null) {
+                        val applied = devicePrefs.applyRemoteProfileIfCurrent(
+                            remote = remote,
+                            expectedAuthGen = startAuthGen,
+                            expectedLocalRev = startLocalRev,
+                            syncedAtLabel = nowLabel,
+                        )
+                        if (!applied) return@launch
+
+                        val needsMergePush =
+                            remote.wishlist.isEmpty() ||
+                            (remote.ownerToken.isBlank() && devicePrefs.ownerToken.isNotBlank()) ||
+                            (remote.finnhubApiKey.isBlank() && devicePrefs.finnhubApiKey.isNotBlank())
+                        if (needsMergePush) {
+                            authClient.upsertProfile(
+                                session,
+                                CloudProfile(
+                                    wishlist = devicePrefs.pinnedWatchlist,
+                                    ownerToken = devicePrefs.ownerToken,
+                                    finnhubApiKey = devicePrefs.finnhubApiKey,
+                                ),
+                            )
+                        }
+                        if (devicePrefs.ownerToken.isNotBlank() && supabaseClient.isConfigured) {
+                            try {
+                                supabaseClient.updateWatchlist(devicePrefs.pinnedWatchlist, devicePrefs.ownerToken)
+                            } catch (_: Exception) {
+                            }
+                        }
+                        Result.success("Synced wishlist & keys from your account")
+                    } else {
+                        // First sign-in on this account: upload local wishlist & keys
+                        val items = devicePrefs.pinnedWatchlist
+                        authClient.upsertProfile(
+                            session,
+                            CloudProfile(
+                                wishlist = items,
+                                ownerToken = devicePrefs.ownerToken,
+                                finnhubApiKey = devicePrefs.finnhubApiKey,
+                            ),
+                        )
+                        if (devicePrefs.authGeneration == startAuthGen) {
+                            devicePrefs.markProfileSynced(startLocalRev, nowLabel)
+                        }
+                        Result.success("Backed up your wishlist & keys to your account")
+                    }
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            withContext(Dispatchers.Main) {
+                if (devicePrefs.authGeneration != startAuthGen) return@withContext
+                result.onSuccess { msg ->
+                    onWishlistChanged(syncCloud = false)
+                    loadTriggers(fetchQuotes = false)
+                    if (!silent) Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                }.onFailure { err ->
+                    if (!silent) Toast.makeText(this@MainActivity, "Sync failed: ${err.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    /** Pushes current local wishlist & keys via the serialized uploader. */
+    private fun syncAccountNow() {
+        Toast.makeText(this, "Syncing wishlist & keys…", Toast.LENGTH_SHORT).show()
+        scheduleCloudUpload(notifyToast = true)
+    }
+
+    private fun signOutAccount() {
+        val session = devicePrefs.loadAuthSession()
+        devicePrefs.clearAuthSession()
+        refreshSettingsUi()
+        Toast.makeText(this, "Signed out (local device settings kept)", Toast.LENGTH_SHORT).show()
+        if (session != null) {
+            scope.launch(Dispatchers.IO) {
+                authClient.signOut(session.accessToken)
+            }
+        }
+    }
+
     private fun pinToChatHead(item: TickerItem) {
+        if (!devicePrefs.isPinned(item.symbol)) {
+            if (!devicePrefs.addToWishlist(item)) {
+                Toast.makeText(this, "Wishlist limit reached (${DevicePrefs.MAX_WISHLIST_SIZE} max)", Toast.LENGTH_SHORT).show()
+                return
+            }
+            onWishlistChanged(syncCloud = true)
+        }
         if (OverlayService.isRunning) {
             val svc = Intent(this, OverlayService::class.java).apply {
                 action = OverlayService.ACTION_SET_TICKER
@@ -2121,11 +3215,11 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Device Security & Keys")
             .setView(box)
             .setPositiveButton("Save") { _, _ ->
-                devicePrefs.ownerToken = tokenInput.text.toString()
-                devicePrefs.finnhubApiKey = finnhubInput.text.toString()
+                devicePrefs.saveDeviceKeys(tokenInput.text.toString(), finnhubInput.text.toString())
                 refreshSettingsUi()
                 loadTriggers(fetchQuotes = false)
                 Toast.makeText(this, "Saved on device", Toast.LENGTH_SHORT).show()
+                onWishlistChanged(syncCloud = true, notifyToast = devicePrefs.isSignedIn)
             }
             .setNegativeButton("Cancel", null)
             .show()

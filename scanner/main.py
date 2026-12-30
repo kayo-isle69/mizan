@@ -11,7 +11,7 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scanner.config import Settings, load_settings, load_watchlist
+from scanner.config import Settings, load_settings, load_watchlist, normalize_synced_watchlist
 from scanner.db import SupabaseDB
 from scanner.notifier import dispatch_alerts
 from scanner.price_triggers import evaluate_price_triggers
@@ -169,13 +169,27 @@ def main(argv: list[str] | None = None) -> int:
 
     watchlist = load_watchlist()
     db = _make_db(settings, dry_run=args.dry_run)
+    if db is not None:
+        try:
+            synced = db.get_synced_watchlist()
+            if synced:
+                watchlist = normalize_synced_watchlist(synced, watchlist)
+                print(
+                    f"[WATCHLIST] Using synced Supabase wishlist "
+                    f"(gold={len(watchlist['gold'])}, crypto={len(watchlist['crypto'])}, stocks={len(watchlist['stocks'])})"
+                )
+        except Exception as exc:
+            print(f"[WARN] Could not load synced watchlist from Supabase ({exc}); using watchlist.json")
 
     total_signals = 0
     errors: list[str] = []
 
     if args.mode in ("gold", "all") and watchlist["gold"]:
         try:
-            gold_anchor = watchlist["gold"][0]
+            gold_anchor = next(
+                (a for a in watchlist["gold"] if a["symbol"] == "XAUTUSDT"),
+                watchlist["gold"][0],
+            )
             daily_gold, _ = fetch_crypto_with_failover(gold_anchor, interval="1d")
             ok, detail = market_filter_ok(daily_gold, "XAUT")
             total_signals += _scan_group("gold", watchlist["gold"], ok, detail, settings, db, args.dry_run)
@@ -185,7 +199,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mode in ("crypto", "all") and watchlist["crypto"]:
         try:
-            btc_anchor = next((a for a in watchlist["crypto"] if a["symbol"] == "BTCUSDT"), watchlist["crypto"][0])
+            btc_anchor = next(
+                (a for a in watchlist["crypto"] if a["symbol"] == "BTCUSDT"),
+                {
+                    "symbol": "BTCUSDT",
+                    "label": "BTC",
+                    "bybit": "BTCUSDT",
+                    "binance": "BTCUSDT",
+                    "okx": "BTC-USDT",
+                },
+            )
             daily_btc, _ = fetch_crypto_with_failover(btc_anchor, interval="1d")
             ok, detail = market_filter_ok(daily_btc, "BTC")
             total_signals += _scan_group("crypto", watchlist["crypto"], ok, detail, settings, db, args.dry_run)

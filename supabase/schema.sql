@@ -650,3 +650,103 @@ begin
   end if;
 end;
 $$;
+
+-- 7. Authenticated per-user cloud profile (private wishlist + synced device keys)
+create table if not exists public.mizan_user_profiles (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  wishlist jsonb not null default '[]'::jsonb,
+  owner_token text not null default '',
+  finnhub_api_key text not null default '',
+  updated_at timestamptz not null default now(),
+  constraint mizan_user_profiles_wishlist_is_array check (jsonb_typeof(wishlist) = 'array')
+);
+
+alter table public.mizan_user_profiles enable row level security;
+
+drop policy if exists "mizan_user_profiles_select_own" on public.mizan_user_profiles;
+create policy "mizan_user_profiles_select_own"
+  on public.mizan_user_profiles for select
+  to authenticated
+  using (auth.uid() = user_id);
+
+drop policy if exists "mizan_user_profiles_insert_own" on public.mizan_user_profiles;
+create policy "mizan_user_profiles_insert_own"
+  on public.mizan_user_profiles for insert
+  to authenticated
+  with check (auth.uid() = user_id);
+
+drop policy if exists "mizan_user_profiles_update_own" on public.mizan_user_profiles;
+create policy "mizan_user_profiles_update_own"
+  on public.mizan_user_profiles for update
+  to authenticated
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+drop policy if exists "mizan_user_profiles_delete_own" on public.mizan_user_profiles;
+create policy "mizan_user_profiles_delete_own"
+  on public.mizan_user_profiles for delete
+  to authenticated
+  using (auth.uid() = user_id);
+
+revoke all on table public.mizan_user_profiles from anon;
+grant select, insert, update, delete on table public.mizan_user_profiles to authenticated, service_role;
+
+-- 8. Synced active watchlist for multi-asset overlay & cloud Python scanner
+alter table public.mizan_overlay_config
+  add column if not exists watchlist jsonb not null default '[]'::jsonb;
+
+alter table public.mizan_overlay_config
+  drop constraint if exists mizan_overlay_config_watchlist_is_array;
+alter table public.mizan_overlay_config
+  add constraint mizan_overlay_config_watchlist_is_array
+  check (jsonb_typeof(watchlist) = 'array');
+
+create or replace function public.mizan_set_watchlist(
+  p_watchlist jsonb,
+  p_owner_token text
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  item jsonb;
+  sym text;
+  lbl text;
+  atype text;
+begin
+  perform public._mizan_assert_owner(p_owner_token);
+
+  if p_watchlist is null or jsonb_typeof(p_watchlist) <> 'array' then
+    raise exception 'watchlist must be a JSON array';
+  end if;
+  if jsonb_array_length(p_watchlist) > 100 then
+    raise exception 'watchlist cannot exceed 100 items';
+  end if;
+
+  for item in select * from jsonb_array_elements(p_watchlist) loop
+    if jsonb_typeof(item) <> 'object' then
+      raise exception 'each watchlist entry must be a JSON object';
+    end if;
+    sym := upper(trim(coalesce(item->>'symbol', '')));
+    lbl := upper(trim(coalesce(item->>'label', sym)));
+    atype := lower(trim(coalesce(item->>'asset_type', 'stock')));
+    if sym !~ '^[A-Za-z0-9.=^_-]{1,20}$' or lbl !~ '^[A-Za-z0-9 .=^_-]{1,24}$' then
+      raise exception 'Invalid watchlist symbol or label: %', sym;
+    end if;
+    if atype not in ('gold', 'material', 'crypto', 'stock') then
+      raise exception 'Invalid watchlist asset_type: %', atype;
+    end if;
+  end loop;
+
+  update public.mizan_overlay_config
+  set
+    watchlist = p_watchlist,
+    updated_at = now()
+  where id = 1;
+end;
+$$;
+
+revoke all on function public.mizan_set_watchlist(jsonb, text) from public;
+grant execute on function public.mizan_set_watchlist(jsonb, text) to anon, authenticated, service_role;

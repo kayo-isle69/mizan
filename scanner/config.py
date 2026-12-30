@@ -115,3 +115,89 @@ def load_watchlist(path: Path | None = None) -> dict[str, list[dict[str, Any]]]:
         "crypto": list(data.get("crypto", [])),
         "stocks": list(data.get("stocks", [])),
     }
+
+
+def normalize_synced_watchlist(
+    raw_items: list[dict[str, Any]] | None,
+    base_watchlist: dict[str, list[dict[str, Any]]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Convert synced app wishlist items into scanner groups while preserving fail-closed Shariah metadata."""
+    if not isinstance(raw_items, list) or not raw_items:
+        return base_watchlist
+
+    base_by_sym: dict[str, dict[str, Any]] = {}
+    for grp in ("gold", "crypto", "stocks"):
+        for entry in base_watchlist.get(grp, []):
+            sym = str(entry.get("symbol", "")).strip().upper()
+            if sym:
+                base_by_sym[sym] = dict(entry)
+
+    out: dict[str, list[dict[str, Any]]] = {"gold": [], "crypto": [], "stocks": []}
+    seen: set[tuple[str, str]] = set()
+
+    base_gold_syms = {
+        str(entry.get("symbol", "")).strip().upper()
+        for entry in base_watchlist.get("gold", [])
+        if entry.get("symbol")
+    }
+
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            continue
+        sym = str(raw.get("symbol", "")).strip().upper()
+        if not sym:
+            continue
+        lbl = str(raw.get("label") or sym).strip().upper()
+        atype = str(raw.get("asset_type") or "stock").strip().lower()
+
+        is_gold_spot = sym in base_gold_syms or sym.startswith("XAUT")
+        if is_gold_spot:
+            if ("gold", sym) in seen:
+                continue
+            seen.add(("gold", sym))
+            if sym in base_by_sym:
+                entry = dict(base_by_sym[sym])
+                entry["label"] = lbl
+            else:
+                base = sym[:-4] if sym.endswith("USDT") and len(sym) > 4 else sym
+                entry = {
+                    "symbol": sym,
+                    "label": lbl,
+                    "sharlife_ticker": base,
+                    "bybit": sym,
+                    "okx": f"{base}-USDT",
+                }
+            out["gold"].append(entry)
+        elif atype in ("crypto", "gold"):
+            if ("crypto", sym) in seen:
+                continue
+            seen.add(("crypto", sym))
+            if sym in base_by_sym:
+                entry = dict(base_by_sym[sym])
+                entry["label"] = lbl
+            else:
+                base = sym[:-4] if sym.endswith("USDT") and len(sym) > 4 else sym.split("-")[0]
+                entry = {
+                    "symbol": sym,
+                    "label": lbl,
+                    "sharlife_ticker": base,
+                    "bybit": sym,
+                    "binance": sym,
+                    "okx": f"{base}-USDT",
+                }
+            out["crypto"].append(entry)
+        elif atype == "stock":
+            if ("stocks", sym) in seen:
+                continue
+            seen.add(("stocks", sym))
+            base_entry = base_by_sym.get(sym)
+            # Fail-closed: only inherit halal_verified from local verified allowlist.
+            entry = {"symbol": sym, "label": lbl}
+            if base_entry and base_entry.get("halal_verified") is True:
+                entry["halal_verified"] = True
+            out["stocks"].append(entry)
+        # Materials futures (e.g. SI=F, CL=F) are tracked live on-device & via price triggers, not spot strategy scan.
+
+    if not (out["gold"] or out["crypto"] or out["stocks"]):
+        return base_watchlist
+    return out
