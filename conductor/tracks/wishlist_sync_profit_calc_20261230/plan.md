@@ -23,6 +23,6 @@
 - [x] Task: Phase Verification & Checkpoint (verified via CodeRabbit & GitHub Actions Gradle APK build in Phase 5).
 
 ## Phase 5: Verification, CodeRabbit Review & Documentation Sync
-- [ ] Task: Run full Python `pytest` suite and Android `./gradlew testDebugUnitTest assembleDebug`.
-- [ ] Task: Run CodeRabbit review (`coderabbit-review`) and apply validated fixes.
-- [ ] Task: Update `DESIGN.md` and Conductor docs (`tracks.md`, `product.md`, `tech-stack.md`), verify secret hygiene, and commit cleanly.
+- [x] Task: Run full Python `pytest` suite (18/18 passed) and Android CI `gradle testDebugUnitTest assembleDebug` (Run `52825369719` passed & uploaded `mizan-overlay-apk`).
+- [x] Task: Run CodeRabbit review (`coderabbit-review` CLI) and apply all 13 validated fixes (5 major + 8 minor) plus unverified hardening checks.
+- [x] Task: Update `DESIGN.md` and Conductor docs (`tracks.md`, `product.md`, `tech-stack.md`), verify secret hygiene, and commit cleanly.

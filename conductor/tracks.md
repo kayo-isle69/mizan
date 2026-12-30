@@ -17,5 +17,5 @@
 
 ---
 
-- [~] **Track: Custom Multi-Asset Wishlist, Account Cloud Sync & Fee-Aware Profit Calculator**
+- [x] **Track: Custom Multi-Asset Wishlist, Account Cloud Sync & Fee-Aware Profit Calculator**
   *Link: [./tracks/wishlist_sync_profit_calc_20261230/index.md](./tracks/wishlist_sync_profit_calc_20261230/index.md)*
