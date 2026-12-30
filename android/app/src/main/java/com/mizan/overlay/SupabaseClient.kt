@@ -126,17 +126,22 @@ class SupabaseClient(
         val active = mutableListOf<PriceTrigger>()
         val pageSize = 1000
         var offset = 0
-        while (true) {
+        var hasMore = true
+        while (hasMore) {
             val req = baseRequest(
                 "mizan_price_triggers?active=eq.true&order=created_at.desc&limit=$pageSize&offset=$offset",
             ).get().build()
-            client.newCall(req).execute().use { resp ->
+            val count = client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
                 val arr = JSONArray(resp.body?.string() ?: "[]")
                 for (i in 0 until arr.length()) {
                     active.add(PriceTrigger.fromJson(arr.getJSONObject(i)))
                 }
-                if (arr.length() < pageSize) break
+                arr.length()
+            }
+            if (count < pageSize) {
+                hasMore = false
+            } else {
                 offset += pageSize
             }
         }
