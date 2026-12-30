@@ -14,3 +14,8 @@
 
 - [x] **Track: Chart-First Trading Terminal, Universal Search & Multi-Asset Price Triggers**
   *Link: [./tracks/terminal_chart_search_triggers_20261230/index.md](./tracks/terminal_chart_search_triggers_20261230/index.md)*
+
+---
+
+- [~] **Track: Custom Multi-Asset Wishlist, Account Cloud Sync & Fee-Aware Profit Calculator**
+  *Link: [./tracks/wishlist_sync_profit_calc_20261230/index.md](./tracks/wishlist_sync_profit_calc_20261230/index.md)*
