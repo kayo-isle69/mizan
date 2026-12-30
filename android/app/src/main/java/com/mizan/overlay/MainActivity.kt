@@ -10,9 +10,11 @@ import android.os.Bundle
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
@@ -235,6 +237,9 @@ class MainActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(DesignTokens.CANVAS_DARK)
+            isFocusable = true
+            isFocusableInTouchMode = true
+            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -256,19 +261,35 @@ class MainActivity : AppCompatActivity() {
         val settingsTab = buildSettingsTab()
 
         tabContainers = listOf(chartTab, calcTab, alertsTab, journalTab, settingsTab)
-        tabContainers.forEach { contentFrame.addView(it) }
+        tabContainers.forEach { tab ->
+            contentFrame.addView(
+                tab,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+        }
 
         bottomNavBar = buildBottomNav()
 
         root.addView(contentFrame)
         root.addView(bottomNavBar)
 
-        // Android 15 (targetSdk 35) edge-to-edge inset safety
+        // Android 15 (targetSdk 35) edge-to-edge + cutout + IME inset safety
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+            )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val bottomInset = maxOf(bars.bottom, ime.bottom)
             contentFrame.setPadding(bars.left, bars.top, bars.right, 0)
-            bottomNavBar.setPadding(bars.left, dp(6), bars.right, dp(6) + bars.bottom)
+            bottomNavBar.setPadding(bars.left, dp(6), bars.right, dp(6) + bottomInset)
             insets
+        }
+        root.post {
+            ViewCompat.requestApplyInsets(root)
+            root.requestFocus()
         }
 
         return root
@@ -277,6 +298,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildBottomNav(): LinearLayout {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(DesignTokens.SURFACE_CARD)
             elevation = dp(8).toFloat()
             layoutParams = LinearLayout.LayoutParams(
@@ -291,10 +313,16 @@ class MainActivity : AppCompatActivity() {
             val tv = TextView(this).apply {
                 text = title
                 gravity = Gravity.CENTER
-                textSize = 11.5f
+                textSize = 11f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                minimumHeight = dp(42)
                 typeface = Typeface.DEFAULT_BOLD
                 setPadding(dp(2), dp(10), dp(2), dp(10))
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(2)
+                    marginEnd = dp(2)
+                }
                 setOnClickListener { selectTab(idx) }
             }
             buttons.add(tv)
@@ -326,7 +354,7 @@ class MainActivity : AppCompatActivity() {
         val titles = listOf(
             "Chart",
             "Calc",
-            if (activeTriggerCount > 0) "Alerts ($activeTriggerCount)" else "Alerts",
+            if (activeTriggerCount > 0) "Alerts·$activeTriggerCount" else "Alerts",
             "Journal",
             "Settings",
         )
@@ -350,10 +378,15 @@ class MainActivity : AppCompatActivity() {
         val scroll = ScrollView(this).apply {
             setBackgroundColor(DesignTokens.CANVAS_DARK)
             isFillViewport = true
+            clipToPadding = false
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(20))
+            setPadding(dp(12), dp(10), dp(12), dp(24))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
         }
 
         // --- 1. Universal Search Bar (Materials, Stocks, Crypto) ---
@@ -431,9 +464,15 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = dp(10) }
         }
+        val catScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(8) }
+        }
         val catRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, dp(8))
         }
         val cats = listOf("ALL" to "All", "MATERIALS" to "Materials", "STOCKS" to "Stocks", "CRYPTO" to "Crypto")
         val catMap = LinkedHashMap<String, TextView>()
@@ -441,6 +480,7 @@ class MainActivity : AppCompatActivity() {
             val chip = TextView(this).apply {
                 text = label
                 textSize = 11.5f
+                maxLines = 1
                 typeface = Typeface.DEFAULT_BOLD
                 setPadding(dp(10), dp(5), dp(10), dp(5))
                 layoutParams = LinearLayout.LayoutParams(
@@ -458,7 +498,8 @@ class MainActivity : AppCompatActivity() {
         }
         searchCatChips = catMap
         updateSearchCategoryStyles()
-        searchResultsCard.addView(catRow)
+        catScroll.addView(catRow)
+        searchResultsCard.addView(catScroll)
 
         searchResultsList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         searchResultsCard.addView(searchResultsList)
@@ -487,72 +528,76 @@ class MainActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(10) }
         }
 
+        // Row 1: Symbol title (left) + Live Price (right) — never collides on narrow phones
         val titleRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val nameCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val symBadgeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         assetSymbolTitle = TextView(this).apply {
             text = currentTicker.label
-            textSize = 20f
+            textSize = 19f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(DesignTokens.TEXT_STRONG)
-        }
-        assetCategoryBadge = TextView(this).apply {
-            text = currentTicker.categoryTag()
-            textSize = 10f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(DesignTokens.PRIMARY)
-            background = DesignTokens.roundedBg(this@MainActivity, DesignTokens.AMBER_BG, DesignTokens.PRIMARY, 4, 1)
-            setPadding(dp(6), dp(2), dp(6), dp(2))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { marginStart = dp(8) }
-        }
-        symBadgeRow.addView(assetSymbolTitle)
-        symBadgeRow.addView(assetCategoryBadge)
-
-        assetSubtitle = TextView(this).apply {
-            text = "${currentTicker.symbol} • ${currentTicker.name}"
-            textSize = 11.5f
-            setTextColor(DesignTokens.TEXT_MUTED_STRONG)
-        }
-        nameCol.addView(symBadgeRow)
-        nameCol.addView(assetSubtitle)
-
-        val priceCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
         }
         assetPriceText = TextView(this).apply {
             text = "$—"
-            textSize = 22f
+            textSize = 20f
+            maxLines = 1
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(DesignTokens.TEXT_STRONG)
         }
+        titleRow.addView(assetSymbolTitle)
+        titleRow.addView(assetPriceText)
+        headerCard.addView(titleRow)
+
+        // Row 2: Category badge + Subtitle (left) + % Change / Provider (right)
+        val subRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        assetCategoryBadge = TextView(this).apply {
+            text = currentTicker.categoryTag()
+            textSize = 9.5f
+            maxLines = 1
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(DesignTokens.PRIMARY)
+            background = DesignTokens.roundedBg(this@MainActivity, DesignTokens.AMBER_BG, DesignTokens.PRIMARY, 4, 1)
+            setPadding(dp(5), dp(2), dp(5), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(6) }
+        }
+        assetSubtitle = TextView(this).apply {
+            text = "${currentTicker.symbol} • ${currentTicker.name}"
+            textSize = 11.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(DesignTokens.TEXT_MUTED_STRONG)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
         assetChangeText = TextView(this).apply {
             text = "Loading…"
-            textSize = 12f
+            textSize = 11.5f
+            maxLines = 1
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(DesignTokens.TEXT_MUTED_STRONG)
         }
-        priceCol.addView(assetPriceText)
-        priceCol.addView(assetChangeText)
+        subRow.addView(assetCategoryBadge)
+        subRow.addView(assetSubtitle)
+        subRow.addView(assetChangeText)
+        headerCard.addView(subRow)
 
-        titleRow.addView(nameCol)
-        titleRow.addView(priceCol)
-        headerCard.addView(titleRow)
-
-        // Action & Timeframe Row
-        val actionRow = LinearLayout(this).apply {
+        // Row 3: Timeframe toggle (left) + Refresh (right)
+        val tfRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(10), 0, 0)
@@ -569,52 +614,86 @@ class MainActivity : AppCompatActivity() {
                 loadChartFor(currentTicker, "1D")
             }
         }
-        actionRow.addView(tf4hBtn)
-        actionRow.addView(tf1dBtn)
-
-        val spacer = View(this).apply {
+        val tfSpacer = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
-        actionRow.addView(spacer)
+        val refreshBtn = compactChip("↻ Refresh") {
+            loadChartFor(currentTicker, currentTimeframe)
+        }.apply {
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+        }
+        tfRow.addView(tf4hBtn)
+        tfRow.addView(tf1dBtn)
+        tfRow.addView(tfSpacer)
+        tfRow.addView(refreshBtn)
+        headerCard.addView(tfRow)
 
+        // Row 4: Full-width evenly distributed action buttons (no horizontal clipping on 360dp screens)
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
         val addAlertBtn = TextView(this).apply {
             text = "+ Price Alert"
+            gravity = Gravity.CENTER
             textSize = 11.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(DesignTokens.ON_PRIMARY)
             background = DesignTokens.roundedBg(this@MainActivity, DesignTokens.PRIMARY, DesignTokens.PRIMARY, 6, 0)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { marginEnd = dp(6) }
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f).apply {
+                marginEnd = dp(6)
+            }
             setOnClickListener { openMultiTriggerDialog(prefill = currentTicker) }
         }
-        pinWatchlistBtn = compactChip("Watch") {
-            val wasPinned = devicePrefs.isPinned(currentTicker.symbol)
-            if (!wasPinned && devicePrefs.pinnedWatchlist.size >= DevicePrefs.MAX_WISHLIST_SIZE) {
-                Toast.makeText(this, "Wishlist limit reached (${DevicePrefs.MAX_WISHLIST_SIZE} max)", Toast.LENGTH_SHORT).show()
-                return@compactChip
+        pinWatchlistBtn = TextView(this).apply {
+            text = "★ Watched"
+            gravity = Gravity.CENTER
+            textSize = 11.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(DesignTokens.TEXT_PRIMARY)
+            background = DesignTokens.roundedBg(this@MainActivity, DesignTokens.SURFACE_ELEVATED, DesignTokens.HAIRLINE, 6)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
             }
-            val pinned = devicePrefs.togglePinned(currentTicker)
-            onWishlistChanged()
-            Toast.makeText(
-                this,
-                if (pinned) "Added ${currentTicker.label} to Live Wishlist" else "Removed ${currentTicker.label} from Live Wishlist",
-                Toast.LENGTH_SHORT,
-            ).show()
+            setOnClickListener {
+                val wasPinned = devicePrefs.isPinned(currentTicker.symbol)
+                if (!wasPinned && devicePrefs.pinnedWatchlist.size >= DevicePrefs.MAX_WISHLIST_SIZE) {
+                    Toast.makeText(this@MainActivity, "Wishlist limit reached (${DevicePrefs.MAX_WISHLIST_SIZE} max)", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val pinned = devicePrefs.togglePinned(currentTicker)
+                onWishlistChanged()
+                Toast.makeText(
+                    this@MainActivity,
+                    if (pinned) "Added ${currentTicker.label} to Live Wishlist" else "Removed ${currentTicker.label} from Live Wishlist",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
         }
-        val pinHeadBtn = compactChip("Head") {
-            pinToChatHead(currentTicker)
-        }
-        val refreshBtn = compactChip("↻") {
-            loadChartFor(currentTicker, currentTimeframe)
+        val pinHeadBtn = TextView(this).apply {
+            text = "Chat Head"
+            gravity = Gravity.CENTER
+            textSize = 11.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(DesignTokens.TEXT_PRIMARY)
+            background = DesignTokens.roundedBg(this@MainActivity, DesignTokens.SURFACE_ELEVATED, DesignTokens.HAIRLINE, 6)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.95f)
+            setOnClickListener { pinToChatHead(currentTicker) }
         }
 
         actionRow.addView(addAlertBtn)
         actionRow.addView(pinWatchlistBtn)
         actionRow.addView(pinHeadBtn)
-        actionRow.addView(refreshBtn)
         headerCard.addView(actionRow)
         root.addView(headerCard)
 
@@ -662,26 +741,33 @@ class MainActivity : AppCompatActivity() {
         }
         scoreHeader.addView(TextView(this).apply {
             text = "Strategy Match"
-            textSize = 14.5f
+            textSize = 14f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(DesignTokens.TEXT_STRONG)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
         })
         scoreStatusBadge = TextView(this).apply {
             text = "LOADING"
-            textSize = 10.5f
+            textSize = 10f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(DesignTokens.TEXT_MUTED_STRONG)
             background = DesignTokens.roundedBg(this@MainActivity, DesignTokens.SURFACE_ELEVATED, DesignTokens.HAIRLINE, 6)
-            setPadding(dp(8), dp(3), dp(8), dp(3))
+            setPadding(dp(7), dp(3), dp(7), dp(3))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { marginEnd = dp(10) }
+            ).apply { marginEnd = dp(8) }
         }
         scorePercentText = TextView(this).apply {
             text = "—%"
-            textSize = 22f
+            textSize = 20f
+            maxLines = 1
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(DesignTokens.PRIMARY)
         }
@@ -1365,7 +1451,9 @@ class MainActivity : AppCompatActivity() {
 
             val textCol = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8)
+                }
             }
             textCol.addView(TextView(this).apply {
                 text = rule.name
@@ -1402,10 +1490,15 @@ class MainActivity : AppCompatActivity() {
         val scroll = ScrollView(this).apply {
             setBackgroundColor(DesignTokens.CANVAS_DARK)
             isFillViewport = true
+            clipToPadding = false
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(14), dp(12), dp(24))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
         }
 
         root.addView(TextView(this).apply {
@@ -1823,10 +1916,15 @@ class MainActivity : AppCompatActivity() {
         val scroll = ScrollView(this).apply {
             setBackgroundColor(DesignTokens.CANVAS_DARK)
             isFillViewport = true
+            clipToPadding = false
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(14), dp(12), dp(24))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
         }
 
         val topRow = LinearLayout(this).apply {
@@ -2441,10 +2539,15 @@ class MainActivity : AppCompatActivity() {
         val scroll = ScrollView(this).apply {
             setBackgroundColor(DesignTokens.CANVAS_DARK)
             isFillViewport = true
+            clipToPadding = false
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(14), dp(12), dp(24))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
         }
 
         root.addView(TextView(this).apply {
@@ -2706,10 +2809,15 @@ class MainActivity : AppCompatActivity() {
         val scroll = ScrollView(this).apply {
             setBackgroundColor(DesignTokens.CANVAS_DARK)
             isFillViewport = true
+            clipToPadding = false
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(14), dp(12), dp(24))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
         }
 
         root.addView(TextView(this).apply {

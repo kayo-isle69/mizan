@@ -149,7 +149,7 @@ class CandlestickChartView(context: Context) : View(context) {
         val visibleCount = min(candles.size, MAX_VISIBLE_BARS)
         val startIdx = candles.size - visibleCount
         val padLeft = dp(8f)
-        val padRight = dp(66f)
+        val padRight = dp(76f)
         val chartW = (width - padLeft - padRight).coerceAtLeast(1f)
 
         when (event.action) {
@@ -188,8 +188,8 @@ class CandlestickChartView(context: Context) : View(context) {
         val startIdx = candles.size - visibleCount
 
         val padLeft = dp(8f)
-        val padRight = dp(66f)
-        val padTop = dp(24f)
+        val padRight = dp(76f)
+        val padTop = dp(26f)
         val padBottom = dp(14f)
         val chartW = (w - padLeft - padRight).coerceAtLeast(1f)
         val chartH = (h - padTop - padBottom).coerceAtLeast(1f)
@@ -242,7 +242,8 @@ class CandlestickChartView(context: Context) : View(context) {
         high20?.takeIf { it.isFinite() && it in minP..maxP }?.let { h20 ->
             val y = yFor(h20)
             canvas.drawLine(padLeft, y, w - padRight, y, high20Paint)
-            canvas.drawText("H20 ${formatPrice(h20)}", padLeft + dp(4f), y - dp(3f), axisTextPaint)
+            val labelY = (y - dp(3f)).coerceAtLeast(padTop + dp(10f))
+            canvas.drawText("H20 ${formatPrice(h20)}", padLeft + dp(4f), labelY, axisTextPaint)
         }
 
         // 3. Candlesticks
@@ -267,10 +268,13 @@ class CandlestickChartView(context: Context) : View(context) {
         drawSeries(canvas, ema14, startIdx, ema14Paint, ::xFor, ::yFor)
         drawSeries(canvas, ema7, startIdx, ema7Paint, ::xFor, ::yFor)
 
-        // 5. Active Price Trigger lines
-        for (trig in triggers) {
+        // 5. Active Price Trigger lines (de-conflict overlapping axis labels vertically)
+        val visibleTriggers = triggers
+            .filter { it.targetPrice in minP..maxP }
+            .sortedByDescending { it.targetPrice }
+        var lastTagBottom = padTop - dp(2f)
+        for (trig in visibleTriggers) {
             val tp = trig.targetPrice
-            if (tp !in minP..maxP) continue
             val y = yFor(tp)
             val color = when (trig.direction) {
                 "UP" -> DesignTokens.TRADING_UP
@@ -288,9 +292,15 @@ class CandlestickChartView(context: Context) : View(context) {
                 else -> "◎"
             }
             val label = "$arrow${formatPrice(tp)}"
-            tagRect.set(w - padRight + dp(2f), y - dp(8f), w - dp(2f), y + dp(8f))
+            val tagHalfH = dp(8f)
+            val tagCenterY = (y).coerceIn(lastTagBottom + tagHalfH + dp(2f), h - padBottom - tagHalfH)
+            tagRect.set(w - padRight + dp(2f), tagCenterY - tagHalfH, w - dp(2f), tagCenterY + tagHalfH)
+            lastTagBottom = tagRect.bottom
             canvas.drawRoundRect(tagRect, dp(3f), dp(3f), triggerTagBgPaint)
-            canvas.drawText(label, tagRect.left + dp(3f), y + dp(3.5f), triggerTagTextPaint)
+            canvas.save()
+            canvas.clipRect(tagRect)
+            canvas.drawText(label, tagRect.left + dp(3f), tagCenterY + dp(3.5f), triggerTagTextPaint)
+            canvas.restore()
         }
 
         // 6. Touch Crosshair HUD
