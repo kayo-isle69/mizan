@@ -19,3 +19,8 @@
 
 - [x] **Track: Custom Multi-Asset Wishlist, Account Cloud Sync & Fee-Aware Profit Calculator**
   *Link: [./tracks/wishlist_sync_profit_calc_20261230/index.md](./tracks/wishlist_sync_profit_calc_20261230/index.md)*
+
+---
+
+- [x] **Track: 3-Variant Fee-Aware Calculator (Target, Close P&L, Stop Loss)**
+  *Link: [./tracks/calc_variants_20261231/index.md](./tracks/calc_variants_20261231/index.md)*
