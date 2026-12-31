@@ -11,6 +11,18 @@ enum class ProfitTargetMode {
     PERCENT,
 }
 
+enum class CalcVariant {
+    TARGET,
+    CLOSE_PNL,
+    STOP_LOSS,
+}
+
+enum class StopLossInputMode {
+    PRICE,
+    MAX_LOSS_USDT,
+    MAX_LOSS_PERCENT,
+}
+
 data class ProfitCalcResult(
     val entryPrice: Double,
     val investedUsd: Double,
@@ -35,11 +47,16 @@ data class ProfitCalcResult(
 )
 
 /**
- * Pure fee-aware spot target-sell-price calculator backed by BigDecimal arithmetic.
+ * Pure fee-aware spot calculator backed by BigDecimal arithmetic.
  *
- * Uses exact spot compounding math and ceiling display rounding so selling at
- * [formatTargetPrice] guarantees AT LEAST the exact requested net profit AFTER
- * both buy and sell exchange fees (defaults: 0.1% buy + 0.1% sell = 0.2% round-trip),
+ * Supports three variants over the same exact spot compounding model
+ * (defaults: 0.1% buy + 0.1% sell = 0.2% round-trip):
+ * 1. [calculate] — Desired net profit (USDT or %) -> exact target sell price.
+ * 2. [calculateFromClosePrice] — Actual/planned close price -> exact net P&L & payout.
+ * 3. [calculateStopLoss] — Max acceptable loss (USDT or %) -> exact stop-loss price.
+ *
+ * Ceiling display rounding via [formatTargetPrice] ensures computed prices never
+ * under-deliver requested profit (Variant 1) and never exceed max loss (Variant 3),
  * even on micro-priced assets (e.g. 0.000001).
  */
 object ProfitCalculator {
@@ -58,15 +75,107 @@ object ProfitCalculator {
         buyFeePct: Double = DEFAULT_BUY_FEE_PCT,
         sellFeePct: Double = DEFAULT_SELL_FEE_PCT,
     ): ProfitCalcResult? {
+        if (!desiredProfit.isFinite() || desiredProfit < 0.0) return null
+        val fees = validateBase(entryPrice, investedUsd, buyFeePct, sellFeePct) ?: return null
+
+        val desiredBd = BigDecimal.valueOf(desiredProfit)
+        val targetProfitBd = when (mode) {
+            ProfitTargetMode.USDT -> desiredBd
+            ProfitTargetMode.PERCENT -> fees.investedBd.multiply(desiredBd.divide(HUNDRED, MC), MC)
+        }
+        val targetProfitPctBd = targetProfitBd.divide(fees.investedBd, MC).multiply(HUNDRED, MC)
+        val requiredReturnFactor = BigDecimal.ONE.add(targetProfitBd.divide(fees.investedBd, MC), MC)
+        val targetSellBd = fees.entryBd.multiply(requiredReturnFactor, MC).divide(fees.netFactor, MC)
+
+        return buildResult(fees, targetSellBd, targetProfitBd, targetProfitPctBd)
+    }
+
+    /**
+     * Reversed spot calculation: given a close/exit price, returns the exact net payout,
+     * signed net profit/loss (positive = profit, negative = loss), and fee breakdown.
+     */
+    fun calculateFromClosePrice(
+        entryPrice: Double,
+        investedUsd: Double,
+        closePrice: Double,
+        buyFeePct: Double = DEFAULT_BUY_FEE_PCT,
+        sellFeePct: Double = DEFAULT_SELL_FEE_PCT,
+    ): ProfitCalcResult? {
+        if (!closePrice.isFinite() || closePrice <= 0.0) return null
+        val fees = validateBase(entryPrice, investedUsd, buyFeePct, sellFeePct) ?: return null
+
+        val closeBd = BigDecimal.valueOf(closePrice)
+        return buildResult(fees, closeBd, desiredProfitBd = null, desiredProfitPctBd = null)
+    }
+
+    /**
+     * Stop-loss target calculation: given a maximum acceptable net loss (USDT or %),
+     * returns the exact stop-loss sell price after both buy & sell fees.
+     *
+     * Spot exits require exit price > 0, so max loss must be strictly less than 100% of invested.
+     */
+    fun calculateStopLoss(
+        entryPrice: Double,
+        investedUsd: Double,
+        maxLoss: Double,
+        mode: ProfitTargetMode = ProfitTargetMode.USDT,
+        buyFeePct: Double = DEFAULT_BUY_FEE_PCT,
+        sellFeePct: Double = DEFAULT_SELL_FEE_PCT,
+    ): ProfitCalcResult? {
+        if (!maxLoss.isFinite() || maxLoss < 0.0) return null
+        val fees = validateBase(entryPrice, investedUsd, buyFeePct, sellFeePct) ?: return null
+
+        val maxLossInputBd = BigDecimal.valueOf(maxLoss)
+        val maxLossUsdBd = when (mode) {
+            ProfitTargetMode.USDT -> maxLossInputBd
+            ProfitTargetMode.PERCENT -> fees.investedBd.multiply(maxLossInputBd.divide(HUNDRED, MC), MC)
+        }
+        // Spot cannot recover from or exit at <= 0 price, so net loss must stay strictly below invested.
+        if (maxLossUsdBd >= fees.investedBd) return null
+
+        val maxLossPctBd = maxLossUsdBd.divide(fees.investedBd, MC).multiply(HUNDRED, MC)
+        val remainingFactor = BigDecimal.ONE.subtract(maxLossUsdBd.divide(fees.investedBd, MC), MC)
+        if (remainingFactor <= BigDecimal.ZERO) return null
+
+        val stopLossPriceBd = fees.entryBd.multiply(remainingFactor, MC).divide(fees.netFactor, MC)
+        if (stopLossPriceBd <= BigDecimal.ZERO) return null
+
+        return buildResult(
+            fees = fees,
+            exitPriceBd = stopLossPriceBd,
+            desiredProfitBd = maxLossUsdBd.negate(),
+            desiredProfitPctBd = maxLossPctBd.negate(),
+        )
+    }
+
+    private data class BaseInputs(
+        val entryPrice: Double,
+        val investedUsd: Double,
+        val buyFeePct: Double,
+        val sellFeePct: Double,
+        val entryBd: BigDecimal,
+        val investedBd: BigDecimal,
+        val buyFeeBd: BigDecimal,
+        val sellFeeBd: BigDecimal,
+        val fBuy: BigDecimal,
+        val fSell: BigDecimal,
+        val oneMinusBuy: BigDecimal,
+        val netFactor: BigDecimal,
+    )
+
+    private fun validateBase(
+        entryPrice: Double,
+        investedUsd: Double,
+        buyFeePct: Double,
+        sellFeePct: Double,
+    ): BaseInputs? {
         if (!entryPrice.isFinite() || entryPrice <= 0.0) return null
         if (!investedUsd.isFinite() || investedUsd <= 0.0) return null
-        if (!desiredProfit.isFinite() || desiredProfit < 0.0) return null
         if (!buyFeePct.isFinite() || buyFeePct < 0.0 || buyFeePct >= 100.0) return null
         if (!sellFeePct.isFinite() || sellFeePct < 0.0 || sellFeePct >= 100.0) return null
 
         val entryBd = BigDecimal.valueOf(entryPrice)
         val investedBd = BigDecimal.valueOf(investedUsd)
-        val desiredBd = BigDecimal.valueOf(desiredProfit)
         val buyFeeBd = BigDecimal.valueOf(buyFeePct)
         val sellFeeBd = BigDecimal.valueOf(sellFeePct)
 
@@ -77,36 +186,52 @@ object ProfitCalculator {
         val netFactor = oneMinusBuy.multiply(oneMinusSell, MC)
         if (netFactor <= BigDecimal.ZERO) return null
 
-        val targetProfitBd = when (mode) {
-            ProfitTargetMode.USDT -> desiredBd
-            ProfitTargetMode.PERCENT -> investedBd.multiply(desiredBd.divide(HUNDRED, MC), MC)
-        }
-        val targetProfitPctBd = targetProfitBd.divide(investedBd, MC).multiply(HUNDRED, MC)
-
-        val requiredReturnFactor = BigDecimal.ONE.add(targetProfitBd.divide(investedBd, MC), MC)
-        val targetSellBd = entryBd.multiply(requiredReturnFactor, MC).divide(netFactor, MC)
-        val breakevenBd = entryBd.divide(netFactor, MC)
-
-        // Forward verification from invested USDT through buy fee -> sell -> sell fee
-        val qtyNetBoughtBd = investedBd.divide(entryBd, MC).multiply(oneMinusBuy, MC)
-        val buyFeeUsdBd = investedBd.multiply(fBuy, MC)
-        val grossProceedsBd = qtyNetBoughtBd.multiply(targetSellBd, MC)
-        val sellFeeUsdBd = grossProceedsBd.multiply(fSell, MC)
-        val netProceedsBd = grossProceedsBd.subtract(sellFeeUsdBd, MC)
-        val netProfitBd = netProceedsBd.subtract(investedBd, MC)
-        val netProfitPctBd = netProfitBd.divide(investedBd, MC).multiply(HUNDRED, MC)
-        val priceChangePctBd = targetSellBd.subtract(entryBd, MC).divide(entryBd, MC).multiply(HUNDRED, MC)
-
-        return ProfitCalcResult(
+        return BaseInputs(
             entryPrice = entryPrice,
             investedUsd = investedUsd,
-            desiredProfitUsd = targetProfitBd.toDouble(),
-            desiredProfitPct = targetProfitPctBd.toDouble(),
             buyFeePct = buyFeePct,
             sellFeePct = sellFeePct,
-            totalFeePctDisplay = buyFeeBd.add(sellFeeBd).toDouble(),
-            targetSellPrice = targetSellBd.toDouble(),
-            targetSellPriceDecimal = targetSellBd,
+            entryBd = entryBd,
+            investedBd = investedBd,
+            buyFeeBd = buyFeeBd,
+            sellFeeBd = sellFeeBd,
+            fBuy = fBuy,
+            fSell = fSell,
+            oneMinusBuy = oneMinusBuy,
+            netFactor = netFactor,
+        )
+    }
+
+    private fun buildResult(
+        fees: BaseInputs,
+        exitPriceBd: BigDecimal,
+        desiredProfitBd: BigDecimal?,
+        desiredProfitPctBd: BigDecimal?,
+    ): ProfitCalcResult {
+        val breakevenBd = fees.entryBd.divide(fees.netFactor, MC)
+        // Forward verification from invested USDT through buy fee -> sell -> sell fee
+        val qtyNetBoughtBd = fees.investedBd.divide(fees.entryBd, MC).multiply(fees.oneMinusBuy, MC)
+        val buyFeeUsdBd = fees.investedBd.multiply(fees.fBuy, MC)
+        val grossProceedsBd = qtyNetBoughtBd.multiply(exitPriceBd, MC)
+        val sellFeeUsdBd = grossProceedsBd.multiply(fees.fSell, MC)
+        val netProceedsBd = grossProceedsBd.subtract(sellFeeUsdBd, MC)
+        val netProfitBd = netProceedsBd.subtract(fees.investedBd, MC)
+        val netProfitPctBd = netProfitBd.divide(fees.investedBd, MC).multiply(HUNDRED, MC)
+        val priceChangePctBd = exitPriceBd.subtract(fees.entryBd, MC).divide(fees.entryBd, MC).multiply(HUNDRED, MC)
+
+        val resolvedDesiredUsd = desiredProfitBd ?: netProfitBd
+        val resolvedDesiredPct = desiredProfitPctBd ?: netProfitPctBd
+
+        return ProfitCalcResult(
+            entryPrice = fees.entryPrice,
+            investedUsd = fees.investedUsd,
+            desiredProfitUsd = resolvedDesiredUsd.toDouble(),
+            desiredProfitPct = resolvedDesiredPct.toDouble(),
+            buyFeePct = fees.buyFeePct,
+            sellFeePct = fees.sellFeePct,
+            totalFeePctDisplay = fees.buyFeeBd.add(fees.sellFeeBd).toDouble(),
+            targetSellPrice = exitPriceBd.toDouble(),
+            targetSellPriceDecimal = exitPriceBd,
             breakevenPrice = breakevenBd.toDouble(),
             breakevenPriceDecimal = breakevenBd,
             priceChangePct = priceChangePctBd.toDouble(),
@@ -159,6 +284,32 @@ object ProfitCalculator {
             else -> 2
         }
         return String.format(Locale.US, "%,.${decimals}f", value)
+    }
+
+    fun formatSignedUsd(value: Double): String {
+        if (!value.isFinite()) return "—"
+        val formatted = formatUsd(abs(value))
+        val isZero = formatted.all { it == '0' || it == '.' || it == ',' }
+        if (isZero) return "+$0.00"
+        return if (value < 0.0) "-$$formatted" else "+$$formatted"
+    }
+
+    fun formatSignedPct(value: Double): String {
+        if (!value.isFinite()) return "—"
+        val formatted = String.format(Locale.US, "%.2f", abs(value))
+        val isZero = formatted.all { it == '0' || it == '.' }
+        if (isZero) return "+0.00%"
+        return if (value < 0.0) "-$formatted%" else "+$formatted%"
+    }
+
+    /** Formats a user-entered close price without ceiling inflation for alerts or display. */
+    fun formatPlainPrice(value: BigDecimal, withGrouping: Boolean = false): String {
+        if (value <= BigDecimal.ZERO) return "—"
+        val raw = value.stripTrailingZeros().toPlainString()
+        if (!withGrouping) return raw
+        val parts = raw.split('.')
+        val intGrouped = addThousandsCommas(parts[0])
+        return if (parts.size > 1) "$intGrouped.${parts[1]}" else intGrouped
     }
 
     private fun trimExtraZeros(formatted: String, minDecimals: Int): String {

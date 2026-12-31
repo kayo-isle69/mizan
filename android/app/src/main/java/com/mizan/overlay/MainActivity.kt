@@ -89,26 +89,43 @@ class MainActivity : AppCompatActivity() {
     private var currentTimeframe = "4H"
     private var currentSnapshot: ChartSnapshot? = null
 
-    // Tab 1: Profit Target Calculator
+    // Tab 1: 3-Variant Fee-Aware Trade Calculator (Target, Close P&L, Stop Loss)
+    private lateinit var calcSubtitleText: TextView
+    private lateinit var calcVariantTargetBtn: TextView
+    private lateinit var calcVariantCloseBtn: TextView
+    private lateinit var calcVariantStopBtn: TextView
     private lateinit var calcEntryInput: EditText
     private lateinit var calcInvestedInput: EditText
+    private lateinit var calcValueLabelText: TextView
     private lateinit var calcProfitInput: EditText
     private lateinit var calcBuyFeeInput: EditText
     private lateinit var calcSellFeeInput: EditText
     private lateinit var calcModeUsdBtn: TextView
     private lateinit var calcModePctBtn: TextView
+    private lateinit var calcSlPriceBtn: TextView
+    private lateinit var calcSlUsdBtn: TextView
+    private lateinit var calcSlPctBtn: TextView
     private lateinit var calcUseLiveBtn: TextView
+    private lateinit var calcUseLiveCloseBtn: TextView
     private lateinit var calcFeeSummaryText: TextView
+    private lateinit var calcResultCard: LinearLayout
+    private lateinit var calcHeroLabelText: TextView
     private lateinit var calcHeroPriceText: TextView
     private lateinit var calcHeroSubText: TextView
     private lateinit var calcBreakdownText: TextView
     private lateinit var calcSetAlertBtn: Button
+    private var calcVariant: CalcVariant = CalcVariant.TARGET
     private var calcProfitMode: ProfitTargetMode = ProfitTargetMode.USDT
+    private var calcStopLossMode: StopLossInputMode = StopLossInputMode.PRICE
+    private val calcInputCache = mutableMapOf<String, String>()
     private var lastCalcResult: ProfitCalcResult? = null
     private var calcAsset: TickerItem = WatchlistDefaults.items[0]
     private var calcEntryEditGen: Long = 0L
+    private var calcCloseEditGen: Long = 0L
     private var calcProgrammaticEntryEdit: Boolean = false
+    private var calcProgrammaticValueEdit: Boolean = false
     private var calcQuoteJob: Job? = null
+    private var calcCloseQuoteJob: Job? = null
 
     // Serialized coalescing cloud upload worker (prevents out-of-order overwrites)
     private var cloudUploadJob: Job? = null
@@ -341,6 +358,7 @@ class MainActivity : AppCompatActivity() {
         when (index) {
             1 -> {
                 calcUseLiveBtn.text = "Use ${currentTicker.label}"
+                updateCalcLiveCloseButtonLabel()
                 recalculateProfitTarget()
             }
             2 -> loadTriggers(fetchQuotes = true)
@@ -1011,8 +1029,9 @@ class MainActivity : AppCompatActivity() {
         if (::calcUseLiveBtn.isInitialized) {
             calcUseLiveBtn.text = "Use ${item.label}"
             if (calcEntryInput.text.isNullOrBlank()) {
-                calcAsset = item
-                calcSetAlertBtn.text = "+ Set Price Alert (${calcAsset.label})"
+                setCalcAsset(item)
+            } else {
+                updateCalcLiveCloseButtonLabel()
             }
         }
         rebuildWatchlistChips()
@@ -1483,7 +1502,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // TAB 1: FEE-AWARE TARGET SELL PRICE CALCULATOR
+    // TAB 1: 3-VARIANT FEE-AWARE TRADE CALCULATOR (TARGET / CLOSE P&L / STOP LOSS)
     // =========================================================================
 
     private fun buildCalcTab(): View {
@@ -1502,17 +1521,45 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "Profit Target Calculator"
+            text = "Trade Calculator"
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(DesignTokens.TEXT_STRONG)
         })
-        root.addView(TextView(this).apply {
+        calcSubtitleText = TextView(this).apply {
             text = "Exact sell price to pocket your full net profit after both buy & sell fees"
             textSize = 11.5f
             setTextColor(DesignTokens.TEXT_MUTED_STRONG)
-            setPadding(0, dp(2), 0, dp(12))
-        })
+            setPadding(0, dp(2), 0, dp(10))
+        }
+        root.addView(calcSubtitleText)
+
+        // --- 3-Way Variant Switcher (Target | Close P&L | Stop Loss) ---
+        val variantBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = DesignTokens.roundedBg(this@MainActivity, DesignTokens.SURFACE_CARD, DesignTokens.HAIRLINE, 10)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(12) }
+        }
+        fun variantPill(label: String, variant: CalcVariant): TextView = TextView(this).apply {
+            text = label
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { setCalcVariant(variant) }
+        }
+        calcVariantTargetBtn = variantPill("Target", CalcVariant.TARGET)
+        calcVariantCloseBtn = variantPill("Close P&L", CalcVariant.CLOSE_PNL)
+        calcVariantStopBtn = variantPill("Stop Loss", CalcVariant.STOP_LOSS)
+        variantBar.addView(calcVariantTargetBtn)
+        variantBar.addView(calcVariantCloseBtn)
+        variantBar.addView(calcVariantStopBtn)
+        root.addView(variantBar)
 
         val recalcWatcher = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -1540,6 +1587,18 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(DesignTokens.TEXT_MUTED_STRONG)
             setPadding(dp(2), dp(8), dp(2), dp(4))
+        }
+
+        fun subModePill(label: String, marginEndDp: Int = 6, onClick: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { if (marginEndDp > 0) marginEnd = dp(marginEndDp) }
+            setOnClickListener { onClick() }
         }
 
         // --- Inputs Card ---
@@ -1586,6 +1645,11 @@ class MainActivity : AppCompatActivity() {
                 if (!calcProgrammaticEntryEdit) {
                     calcEntryEditGen++
                     calcQuoteJob?.cancel()
+                    if (s.isNullOrBlank()) {
+                        setCalcAsset(currentTicker)
+                    } else {
+                        updateCalcLiveCloseButtonLabel()
+                    }
                 }
             }
         })
@@ -1596,42 +1660,64 @@ class MainActivity : AppCompatActivity() {
         calcInvestedInput = styledDecimalInput("e.g. 100.00")
         inputCard.addView(calcInvestedInput)
 
-        // Desired Profit + USDT ($) / % toggle (USDT default)
-        val profitHeaderRow = LinearLayout(this).apply {
+        // Dynamic 3rd Field Header (Target Profit / Close Price / Stop Loss)
+        val valueHeaderRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(10), 0, dp(4))
         }
-        profitHeaderRow.addView(TextView(this).apply {
+        calcValueLabelText = TextView(this).apply {
             text = "Desired Net Profit"
             textSize = 11.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(DesignTokens.TEXT_MUTED_STRONG)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        calcModeUsdBtn = TextView(this).apply {
-            text = "USDT ($)"
+        }
+        valueHeaderRow.addView(calcValueLabelText)
+
+        calcModeUsdBtn = subModePill("USDT ($)", 6) { setCalcProfitMode(ProfitTargetMode.USDT) }
+        calcModePctBtn = subModePill("Percent (%)", 0) { setCalcProfitMode(ProfitTargetMode.PERCENT) }
+        valueHeaderRow.addView(calcModeUsdBtn)
+        valueHeaderRow.addView(calcModePctBtn)
+
+        calcUseLiveCloseBtn = TextView(this).apply {
+            text = "Use ${currentTicker.label}"
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { marginEnd = dp(6) }
-            setOnClickListener { setCalcProfitMode(ProfitTargetMode.USDT) }
+            setTextColor(DesignTokens.PRIMARY)
+            background = DesignTokens.roundedBg(this@MainActivity, DesignTokens.AMBER_BG, DesignTokens.PRIMARY, 6)
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            visibility = View.GONE
+            setOnClickListener { fillCalcCloseFromLiveChart() }
         }
-        calcModePctBtn = TextView(this).apply {
-            text = "Percent (%)"
-            textSize = 11f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            setOnClickListener { setCalcProfitMode(ProfitTargetMode.PERCENT) }
+        valueHeaderRow.addView(calcUseLiveCloseBtn)
+
+        calcSlPriceBtn = subModePill("Price", 5) { setCalcStopLossMode(StopLossInputMode.PRICE) }.apply {
+            visibility = View.GONE
         }
-        profitHeaderRow.addView(calcModeUsdBtn)
-        profitHeaderRow.addView(calcModePctBtn)
-        inputCard.addView(profitHeaderRow)
+        calcSlUsdBtn = subModePill("Max $", 5) { setCalcStopLossMode(StopLossInputMode.MAX_LOSS_USDT) }.apply {
+            visibility = View.GONE
+        }
+        calcSlPctBtn = subModePill("Max %", 0) { setCalcStopLossMode(StopLossInputMode.MAX_LOSS_PERCENT) }.apply {
+            visibility = View.GONE
+        }
+        valueHeaderRow.addView(calcSlPriceBtn)
+        valueHeaderRow.addView(calcSlUsdBtn)
+        valueHeaderRow.addView(calcSlPctBtn)
+        inputCard.addView(valueHeaderRow)
 
         calcProfitInput = styledDecimalInput("e.g. 1.00 (exact USDT net profit)")
+        calcProfitInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (!calcProgrammaticValueEdit) {
+                    calcInputCache[currentCalcInputSlot()] = s?.toString().orEmpty()
+                    calcCloseEditGen++
+                    calcCloseQuoteJob?.cancel()
+                }
+            }
+        })
         inputCard.addView(calcProfitInput)
 
         // Buy Fee % + Sell Fee % (default 0.1% + 0.1% = 0.2% round-trip)
@@ -1701,17 +1787,19 @@ class MainActivity : AppCompatActivity() {
         root.addView(inputCard)
 
         // --- Hero Output Card ---
-        val resultCard = LinearLayout(this).apply {
+        calcResultCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = DesignTokens.roundedBg(this@MainActivity, DesignTokens.SURFACE_CARD, DesignTokens.TRADING_UP, 12)
             setPadding(dp(14), dp(14), dp(14), dp(14))
         }
-        resultCard.addView(TextView(this).apply {
+        calcHeroLabelText = TextView(this).apply {
             text = "TARGET SELL PRICE (AFTER ALL FEES)"
             textSize = 10.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(DesignTokens.TEXT_MUTED_STRONG)
-        })
+        }
+        calcResultCard.addView(calcHeroLabelText)
+
         calcHeroPriceText = TextView(this).apply {
             text = "$—"
             textSize = 28f
@@ -1719,7 +1807,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(DesignTokens.TRADING_UP)
             setPadding(0, dp(4), 0, dp(2))
         }
-        resultCard.addView(calcHeroPriceText)
+        calcResultCard.addView(calcHeroPriceText)
 
         calcHeroSubText = TextView(this).apply {
             text = "Enter entry price, invested USDT & desired profit above"
@@ -1728,7 +1816,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(DesignTokens.TEXT_MUTED_STRONG)
             setPadding(0, 0, 0, dp(10))
         }
-        resultCard.addView(calcHeroSubText)
+        calcResultCard.addView(calcHeroSubText)
 
         calcBreakdownText = TextView(this).apply {
             text = "Fee-aware breakdown will appear here."
@@ -1743,74 +1831,221 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = dp(12) }
         }
-        resultCard.addView(calcBreakdownText)
+        calcResultCard.addView(calcBreakdownText)
 
         val calcActionsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         calcSetAlertBtn = primaryBtn("+ Set Price Alert (${calcAsset.label})", 1.5f) {
             val res = lastCalcResult
             if (res == null) {
-                Toast.makeText(this, "Enter valid numbers first to calculate a target price", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Enter valid numbers first to set a price alert", Toast.LENGTH_SHORT).show()
                 return@primaryBtn
+            }
+            val (targetStr, direction, note) = when (calcVariant) {
+                CalcVariant.TARGET -> Triple(
+                    ProfitCalculator.formatTargetPrice(res.targetSellPriceDecimal, withGrouping = false),
+                    "UP",
+                    "Sell target (${ProfitCalculator.formatSignedUsd(res.netProfitUsd)} net)",
+                )
+                CalcVariant.CLOSE_PNL -> Triple(
+                    ProfitCalculator.formatPlainPrice(res.targetSellPriceDecimal, withGrouping = false),
+                    if (res.targetSellPrice >= res.entryPrice) "UP" else "DOWN",
+                    "Close price (${ProfitCalculator.formatSignedUsd(res.netProfitUsd)} net)",
+                )
+                CalcVariant.STOP_LOSS -> {
+                    val priceStr = if (calcStopLossMode == StopLossInputMode.PRICE) {
+                        ProfitCalculator.formatPlainPrice(res.targetSellPriceDecimal, withGrouping = false)
+                    } else {
+                        ProfitCalculator.formatTargetPrice(res.targetSellPriceDecimal, withGrouping = false)
+                    }
+                    val suffix = if (calcStopLossMode == StopLossInputMode.PRICE) "net" else "max cap"
+                    Triple(priceStr, "DOWN", "Stop-loss (${ProfitCalculator.formatSignedUsd(res.netProfitUsd)} $suffix)")
+                }
             }
             openMultiTriggerDialog(
                 prefill = calcAsset,
-                prefillTargetPriceStr = ProfitCalculator.formatTargetPrice(res.targetSellPriceDecimal, withGrouping = false),
-                prefillDirection = "UP",
-                prefillNote = "Sell target (+$${ProfitCalculator.formatUsd(res.netProfitUsd)} net)",
+                prefillTargetPriceStr = targetStr,
+                prefillDirection = direction,
+                prefillNote = note,
             )
         }
         calcActionsRow.addView(calcSetAlertBtn)
         calcActionsRow.addView(secondaryBtn("Clear", 0.65f, last = true) {
             calcQuoteJob?.cancel()
+            calcCloseQuoteJob?.cancel()
             calcEntryEditGen++
-            calcAsset = currentTicker
-            calcSetAlertBtn.text = "+ Set Price Alert (${calcAsset.label})"
+            calcCloseEditGen++
+            calcInputCache.clear()
+            calcProgrammaticEntryEdit = true
             calcEntryInput.setText("")
+            calcProgrammaticEntryEdit = false
             calcInvestedInput.setText("")
+            calcProgrammaticValueEdit = true
             calcProfitInput.setText("")
+            calcProgrammaticValueEdit = false
+            setCalcAsset(currentTicker)
             calcBuyFeeInput.setText(ProfitCalculator.DEFAULT_BUY_FEE_PCT.toString())
             calcSellFeeInput.setText(ProfitCalculator.DEFAULT_SELL_FEE_PCT.toString())
             recalculateProfitTarget()
         })
-        resultCard.addView(calcActionsRow)
+        calcResultCard.addView(calcActionsRow)
 
-        root.addView(resultCard)
+        root.addView(calcResultCard)
         scroll.addView(root)
-        setCalcProfitMode(ProfitTargetMode.USDT)
+        setCalcVariant(CalcVariant.TARGET)
         return scroll
+    }
+
+    private fun currentCalcInputSlot(): String = when (calcVariant) {
+        CalcVariant.TARGET -> "TARGET"
+        CalcVariant.CLOSE_PNL -> "CLOSE_PNL"
+        CalcVariant.STOP_LOSS -> if (calcStopLossMode == StopLossInputMode.PRICE) "SL_PRICE" else "SL_MAX_LOSS"
+    }
+
+    private fun updateCalcAlertButtonLabel() {
+        if (!::calcSetAlertBtn.isInitialized) return
+        calcSetAlertBtn.text = when (calcVariant) {
+            CalcVariant.TARGET -> "+ Set Price Alert (${calcAsset.label})"
+            CalcVariant.CLOSE_PNL -> "+ Set Close Alert (${calcAsset.label})"
+            CalcVariant.STOP_LOSS -> "+ Set Stop-Loss Alert (${calcAsset.label})"
+        }
+    }
+
+    private fun updateCalcLiveCloseButtonLabel() {
+        if (!::calcUseLiveCloseBtn.isInitialized || !::calcEntryInput.isInitialized) return
+        val labelAsset = if (calcEntryInput.text.isNullOrBlank()) currentTicker else calcAsset
+        calcUseLiveCloseBtn.text = "Use ${labelAsset.label}"
+    }
+
+    private fun setCalcAsset(nextAsset: TickerItem) {
+        val assetChanged = !calcAsset.symbol.equals(nextAsset.symbol, true)
+        calcAsset = nextAsset
+        if (assetChanged) {
+            // Invalidate absolute-price caches so prices from a previous asset are never mixed with the new entry.
+            calcInputCache.remove("CLOSE_PNL")
+            calcInputCache.remove("SL_PRICE")
+            calcCloseQuoteJob?.cancel()
+            calcCloseEditGen++
+            val activeSlot = currentCalcInputSlot()
+            if (::calcProfitInput.isInitialized && (activeSlot == "CLOSE_PNL" || activeSlot == "SL_PRICE")) {
+                calcProgrammaticValueEdit = true
+                calcProfitInput.setText("")
+                calcProgrammaticValueEdit = false
+            }
+        }
+        updateCalcAlertButtonLabel()
+        updateCalcLiveCloseButtonLabel()
+    }
+
+    private fun styleSubPill(view: TextView, active: Boolean) {
+        view.setTextColor(if (active) DesignTokens.ON_PRIMARY else DesignTokens.TEXT_MUTED_STRONG)
+        view.background = DesignTokens.pillBg(
+            this,
+            if (active) DesignTokens.PRIMARY else DesignTokens.SURFACE_ELEVATED,
+            if (active) DesignTokens.PRIMARY else DesignTokens.HAIRLINE,
+        )
+    }
+
+    private fun restoreCalcSlotInput(previousSlot: String) {
+        val nextSlot = currentCalcInputSlot()
+        if (nextSlot == previousSlot) return
+        calcCloseQuoteJob?.cancel()
+        calcCloseEditGen++
+        calcProgrammaticValueEdit = true
+        calcProfitInput.setText(calcInputCache[nextSlot].orEmpty())
+        calcProfitInput.setSelection(calcProfitInput.text.length)
+        calcProgrammaticValueEdit = false
+    }
+
+    private fun setCalcVariant(variant: CalcVariant) {
+        val previousSlot = currentCalcInputSlot()
+        calcVariant = variant
+        restoreCalcSlotInput(previousSlot)
+
+        listOf(
+            calcVariantTargetBtn to CalcVariant.TARGET,
+            calcVariantCloseBtn to CalcVariant.CLOSE_PNL,
+            calcVariantStopBtn to CalcVariant.STOP_LOSS,
+        ).forEach { (btn, v) ->
+            val selected = v == variant
+            btn.setTextColor(if (selected) DesignTokens.ON_PRIMARY else DesignTokens.TEXT_MUTED_STRONG)
+            btn.background = if (selected) {
+                DesignTokens.roundedBg(this, DesignTokens.PRIMARY, DesignTokens.PRIMARY, 7, 0)
+            } else {
+                null
+            }
+        }
+
+        calcSubtitleText.text = when (variant) {
+            CalcVariant.TARGET -> "Exact sell price to pocket your full net profit after both buy & sell fees"
+            CalcVariant.CLOSE_PNL -> "Enter your close price to see exact net payout & profit/loss after fees"
+            CalcVariant.STOP_LOSS -> "Check exact stop-loss damage by price, or solve stop price from max loss"
+        }
+
+        val isTarget = variant == CalcVariant.TARGET
+        val isClose = variant == CalcVariant.CLOSE_PNL
+        val isStop = variant == CalcVariant.STOP_LOSS
+
+        calcModeUsdBtn.visibility = if (isTarget) View.VISIBLE else View.GONE
+        calcModePctBtn.visibility = if (isTarget) View.VISIBLE else View.GONE
+        calcUseLiveCloseBtn.visibility = if (isClose) View.VISIBLE else View.GONE
+        calcSlPriceBtn.visibility = if (isStop) View.VISIBLE else View.GONE
+        calcSlUsdBtn.visibility = if (isStop) View.VISIBLE else View.GONE
+        calcSlPctBtn.visibility = if (isStop) View.VISIBLE else View.GONE
+
+        calcValueLabelText.text = when (variant) {
+            CalcVariant.TARGET -> "Desired Net Profit"
+            CalcVariant.CLOSE_PNL -> "Close Price (USDT)"
+            CalcVariant.STOP_LOSS -> "Stop Loss"
+        }
+
+        updateCalcAlertButtonLabel()
+        refreshCalcSubModeControls()
+        recalculateProfitTarget()
     }
 
     private fun setCalcProfitMode(mode: ProfitTargetMode) {
         calcProfitMode = mode
-        val isUsd = mode == ProfitTargetMode.USDT
-        calcModeUsdBtn.setTextColor(if (isUsd) DesignTokens.ON_PRIMARY else DesignTokens.TEXT_MUTED_STRONG)
-        calcModeUsdBtn.background = DesignTokens.pillBg(
-            this,
-            if (isUsd) DesignTokens.PRIMARY else DesignTokens.SURFACE_ELEVATED,
-            if (isUsd) DesignTokens.PRIMARY else DesignTokens.HAIRLINE,
-        )
-        calcModePctBtn.setTextColor(if (!isUsd) DesignTokens.ON_PRIMARY else DesignTokens.TEXT_MUTED_STRONG)
-        calcModePctBtn.background = DesignTokens.pillBg(
-            this,
-            if (!isUsd) DesignTokens.PRIMARY else DesignTokens.SURFACE_ELEVATED,
-            if (!isUsd) DesignTokens.PRIMARY else DesignTokens.HAIRLINE,
-        )
-        calcProfitInput.hint = if (isUsd) {
-            "e.g. 1.00 (exact USDT net profit)"
-        } else {
-            "e.g. 5.0 (exact % net profit)"
-        }
+        refreshCalcSubModeControls()
         recalculateProfitTarget()
+    }
+
+    private fun setCalcStopLossMode(mode: StopLossInputMode) {
+        val previousSlot = currentCalcInputSlot()
+        calcStopLossMode = mode
+        restoreCalcSlotInput(previousSlot)
+        refreshCalcSubModeControls()
+        recalculateProfitTarget()
+    }
+
+    private fun refreshCalcSubModeControls() {
+        styleSubPill(calcModeUsdBtn, calcProfitMode == ProfitTargetMode.USDT)
+        styleSubPill(calcModePctBtn, calcProfitMode == ProfitTargetMode.PERCENT)
+        styleSubPill(calcSlPriceBtn, calcStopLossMode == StopLossInputMode.PRICE)
+        styleSubPill(calcSlUsdBtn, calcStopLossMode == StopLossInputMode.MAX_LOSS_USDT)
+        styleSubPill(calcSlPctBtn, calcStopLossMode == StopLossInputMode.MAX_LOSS_PERCENT)
+
+        calcProfitInput.hint = when (calcVariant) {
+            CalcVariant.TARGET -> if (calcProfitMode == ProfitTargetMode.USDT) {
+                "e.g. 1.00 (exact USDT net profit)"
+            } else {
+                "e.g. 5.0 (exact % net profit)"
+            }
+            CalcVariant.CLOSE_PNL -> "e.g. 115.00 (planned or actual close)"
+            CalcVariant.STOP_LOSS -> when (calcStopLossMode) {
+                StopLossInputMode.PRICE -> "e.g. 95.00 (stop-loss close price)"
+                StopLossInputMode.MAX_LOSS_USDT -> "e.g. 5.00 (max USDT net loss)"
+                StopLossInputMode.MAX_LOSS_PERCENT -> "e.g. 5.0 (max % net loss)"
+            }
+        }
     }
 
     private fun fillCalcEntryFromLiveChart() {
         calcQuoteJob?.cancel()
         val target = currentTicker
-        calcAsset = target
-        calcSetAlertBtn.text = "+ Set Price Alert (${calcAsset.label})"
 
         val snap = currentSnapshot
         if (snap != null && snap.ticker.symbol.equals(target.symbol, true) && snap.livePrice != null) {
+            setCalcAsset(target)
             calcProgrammaticEntryEdit = true
             calcEntryInput.setText(formatPrice(snap.livePrice).replace(",", ""))
             calcProgrammaticEntryEdit = false
@@ -1827,8 +2062,7 @@ class MainActivity : AppCompatActivity() {
                     return@withContext
                 }
                 if (live != null) {
-                    calcAsset = target
-                    calcSetAlertBtn.text = "+ Set Price Alert (${calcAsset.label})"
+                    setCalcAsset(target)
                     calcProgrammaticEntryEdit = true
                     calcEntryInput.setText(formatPrice(live).replace(",", ""))
                     calcProgrammaticEntryEdit = false
@@ -1840,11 +2074,58 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun fillCalcCloseFromLiveChart() {
+        calcCloseQuoteJob?.cancel()
+        val entryBlank = calcEntryInput.text.isNullOrBlank()
+        val target = if (entryBlank) currentTicker else calcAsset
+        val snap = currentSnapshot
+        if (snap != null && snap.ticker.symbol.equals(target.symbol, true) && snap.livePrice != null) {
+            if (entryBlank) setCalcAsset(target)
+            val priceText = formatPrice(snap.livePrice).replace(",", "")
+            calcInputCache["CLOSE_PNL"] = priceText
+            calcProgrammaticValueEdit = true
+            calcProfitInput.setText(priceText)
+            calcProgrammaticValueEdit = false
+            calcCloseEditGen++
+            Toast.makeText(this, "Filled ${target.label} live close price", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val capturedEditGen = calcCloseEditGen
+        Toast.makeText(this, "Fetching ${target.label} live price…", Toast.LENGTH_SHORT).show()
+        calcCloseQuoteJob = scope.launch(Dispatchers.IO) {
+            val live = marketRepo.fetchSpotPrice(target)
+            withContext(Dispatchers.Main) {
+                val nowEntryBlank = calcEntryInput.text.isNullOrBlank()
+                val expectedAsset = if (nowEntryBlank) currentTicker else calcAsset
+                if (calcVariant != CalcVariant.CLOSE_PNL || !expectedAsset.symbol.equals(target.symbol, true) || calcCloseEditGen != capturedEditGen) {
+                    return@withContext
+                }
+                if (live != null) {
+                    if (nowEntryBlank) setCalcAsset(target)
+                    val priceText = formatPrice(live).replace(",", "")
+                    calcInputCache["CLOSE_PNL"] = priceText
+                    calcProgrammaticValueEdit = true
+                    calcProfitInput.setText(priceText)
+                    calcProgrammaticValueEdit = false
+                    calcCloseEditGen++
+                } else {
+                    Toast.makeText(this@MainActivity, "Could not fetch live quote for ${target.label}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun applyCalcHeroAccent(accentColor: Int) {
+        calcHeroPriceText.setTextColor(accentColor)
+        val borderColor = if (accentColor == DesignTokens.TEXT_MUTED_STRONG) DesignTokens.HAIRLINE else accentColor
+        calcResultCard.background = DesignTokens.roundedBg(this, DesignTokens.SURFACE_CARD, borderColor, 12)
+    }
+
     private fun recalculateProfitTarget() {
         if (!::calcEntryInput.isInitialized) return
         val entry = calcEntryInput.text.toString().trim().replace(",", "").toDoubleOrNull()
         val invested = calcInvestedInput.text.toString().trim().replace(",", "").toDoubleOrNull()
-        val desired = calcProfitInput.text.toString().trim().replace(",", "").toDoubleOrNull()
+        val thirdValue = calcProfitInput.text.toString().trim().replace(",", "").toDoubleOrNull()
         val buyFee = calcBuyFeeInput.text.toString().trim().replace(",", "").toDoubleOrNull()
             ?: ProfitCalculator.DEFAULT_BUY_FEE_PCT
         val sellFee = calcSellFeeInput.text.toString().trim().replace(",", "").toDoubleOrNull()
@@ -1858,53 +2139,147 @@ class MainActivity : AppCompatActivity() {
             sellFee,
         )
 
-        if (entry == null || invested == null || desired == null) {
+        if (entry == null || invested == null || thirdValue == null) {
             lastCalcResult = null
+            applyCalcHeroAccent(DesignTokens.TEXT_MUTED_STRONG)
             calcHeroPriceText.text = "$—"
-            calcHeroSubText.text = "Enter entry price, invested USDT & desired profit above"
-            calcBreakdownText.text = "Exact spot compounding accounts for both buy & sell fees so you never end up short (e.g. $0.999 instead of $1.00)."
+            calcHeroLabelText.text = when (calcVariant) {
+                CalcVariant.TARGET -> "TARGET SELL PRICE (AFTER ALL FEES)"
+                CalcVariant.CLOSE_PNL -> "NET PROFIT / LOSS (AFTER ALL FEES)"
+                CalcVariant.STOP_LOSS -> if (calcStopLossMode == StopLossInputMode.PRICE) {
+                    "STOP-LOSS IMPACT (AFTER ALL FEES)"
+                } else {
+                    "EXACT STOP-LOSS PRICE (AFTER FEES)"
+                }
+            }
+            calcHeroSubText.text = when (calcVariant) {
+                CalcVariant.TARGET -> "Enter entry price, invested USDT & desired profit above"
+                CalcVariant.CLOSE_PNL -> "Enter entry price, invested USDT & close price above"
+                CalcVariant.STOP_LOSS -> if (calcStopLossMode == StopLossInputMode.PRICE) {
+                    "Enter entry price, invested USDT & stop-loss close price above"
+                } else {
+                    "Enter entry price, invested USDT & max acceptable loss above"
+                }
+            }
+            calcBreakdownText.text = "Exact spot compounding accounts for both buy & sell fees so you see true net payout and exact profit/loss."
             return
         }
 
-        val res = ProfitCalculator.calculate(
-            entryPrice = entry,
-            investedUsd = invested,
-            desiredProfit = desired,
-            mode = calcProfitMode,
-            buyFeePct = buyFee,
-            sellFeePct = sellFee,
-        )
+        val res = when (calcVariant) {
+            CalcVariant.TARGET -> ProfitCalculator.calculate(
+                entryPrice = entry,
+                investedUsd = invested,
+                desiredProfit = thirdValue,
+                mode = calcProfitMode,
+                buyFeePct = buyFee,
+                sellFeePct = sellFee,
+            )
+            CalcVariant.CLOSE_PNL -> ProfitCalculator.calculateFromClosePrice(
+                entryPrice = entry,
+                investedUsd = invested,
+                closePrice = thirdValue,
+                buyFeePct = buyFee,
+                sellFeePct = sellFee,
+            )
+            CalcVariant.STOP_LOSS -> when (calcStopLossMode) {
+                StopLossInputMode.PRICE -> ProfitCalculator.calculateFromClosePrice(
+                    entryPrice = entry,
+                    investedUsd = invested,
+                    closePrice = thirdValue,
+                    buyFeePct = buyFee,
+                    sellFeePct = sellFee,
+                )
+                StopLossInputMode.MAX_LOSS_USDT -> ProfitCalculator.calculateStopLoss(
+                    entryPrice = entry,
+                    investedUsd = invested,
+                    maxLoss = thirdValue,
+                    mode = ProfitTargetMode.USDT,
+                    buyFeePct = buyFee,
+                    sellFeePct = sellFee,
+                )
+                StopLossInputMode.MAX_LOSS_PERCENT -> ProfitCalculator.calculateStopLoss(
+                    entryPrice = entry,
+                    investedUsd = invested,
+                    maxLoss = thirdValue,
+                    mode = ProfitTargetMode.PERCENT,
+                    buyFeePct = buyFee,
+                    sellFeePct = sellFee,
+                )
+            }
+        }
         lastCalcResult = res
 
         if (res == null) {
+            applyCalcHeroAccent(DesignTokens.TRADING_DOWN)
             calcHeroPriceText.text = "Invalid"
-            calcHeroSubText.text = "Prices & invested amount must be > 0; fees must be 0–99.9%"
+            calcHeroSubText.text = if (calcVariant == CalcVariant.STOP_LOSS && calcStopLossMode != StopLossInputMode.PRICE) {
+                "Prices & invested must be > 0; max loss must be < 100%; fees 0–99.9%"
+            } else {
+                "Prices & invested amount must be > 0; fees must be 0–99.9%"
+            }
             calcBreakdownText.text = "Check your inputs and try again."
             return
         }
 
-        calcHeroPriceText.text = "$${ProfitCalculator.formatTargetPrice(res.targetSellPriceDecimal, withGrouping = true)}"
-        calcHeroSubText.text = String.format(
-            Locale.US,
-            "Move needed: +%.2f%%  •  Breakeven: $%s",
-            res.priceChangePct,
-            ProfitCalculator.formatTargetPrice(res.breakevenPriceDecimal, withGrouping = true),
-        )
+        val breakevenDisplay = ProfitCalculator.formatTargetPrice(res.breakevenPriceDecimal, withGrouping = true)
+        val signedNetUsd = ProfitCalculator.formatSignedUsd(res.netProfitUsd)
+        val isLoss = signedNetUsd.startsWith("-")
+        val signedNetPct = ProfitCalculator.formatSignedPct(res.netProfitPct)
+        val signedMovePct = ProfitCalculator.formatSignedPct(res.priceChangePct)
+
+        when (calcVariant) {
+            CalcVariant.TARGET -> {
+                applyCalcHeroAccent(DesignTokens.TRADING_UP)
+                calcHeroLabelText.text = "TARGET SELL PRICE (AFTER ALL FEES)"
+                calcHeroPriceText.text = "$${ProfitCalculator.formatTargetPrice(res.targetSellPriceDecimal, withGrouping = true)}"
+                calcHeroSubText.text = "Move needed: $signedMovePct  •  Breakeven: $$breakevenDisplay"
+            }
+            CalcVariant.CLOSE_PNL -> {
+                applyCalcHeroAccent(if (isLoss) DesignTokens.TRADING_DOWN else DesignTokens.TRADING_UP)
+                calcHeroLabelText.text = if (isLoss) "ESTIMATED NET LOSS (AFTER FEES)" else "ESTIMATED NET PROFIT (AFTER FEES)"
+                calcHeroPriceText.text = signedNetUsd
+                calcHeroSubText.text = "ROI: $signedNetPct  •  Net Payout: $${ProfitCalculator.formatUsd(res.netProceedsUsd)}"
+            }
+            CalcVariant.STOP_LOSS -> {
+                if (calcStopLossMode == StopLossInputMode.PRICE) {
+                    applyCalcHeroAccent(if (isLoss) DesignTokens.TRADING_DOWN else DesignTokens.TRADING_UP)
+                    calcHeroLabelText.text = if (isLoss) {
+                        "ESTIMATED NET LOSS (AFTER FEES)"
+                    } else {
+                        "TRAILING STOP NET PROFIT (AFTER FEES)"
+                    }
+                    calcHeroPriceText.text = signedNetUsd
+                    calcHeroSubText.text = "Impact: $signedNetPct  •  Remaining: $${ProfitCalculator.formatUsd(res.netProceedsUsd)}"
+                } else {
+                    applyCalcHeroAccent(DesignTokens.TRADING_DOWN)
+                    calcHeroLabelText.text = "EXACT STOP-LOSS PRICE (AFTER FEES)"
+                    calcHeroPriceText.text = "$${ProfitCalculator.formatTargetPrice(res.targetSellPriceDecimal, withGrouping = true)}"
+                    calcHeroSubText.text = "Move to SL: $signedMovePct  •  Remaining: $${ProfitCalculator.formatUsd(res.netProceedsUsd)}"
+                }
+            }
+        }
+
+        val summaryLabel = when (calcVariant) {
+            CalcVariant.TARGET -> "Guaranteed Net:  "
+            CalcVariant.CLOSE_PNL -> if (isLoss) "Net Loss:        " else "Net Profit:      "
+            CalcVariant.STOP_LOSS -> if (calcStopLossMode == StopLossInputMode.PRICE) {
+                if (isLoss) "Stop-Loss Net:   " else "Trailing Net:    "
+            } else {
+                "Max Net Loss Cap:"
+            }
+        }
+
         calcBreakdownText.text = buildString {
             appendLine(String.format(Locale.US, "Net Qty Bought:   %.6f units", res.qtyNetBought))
+            if (calcVariant != CalcVariant.TARGET) {
+                appendLine("Price Move:       $signedMovePct  (BE: $$breakevenDisplay)")
+            }
             appendLine(String.format(Locale.US, "Buy Fee (%.2f%%):   -$%s", res.buyFeePct, ProfitCalculator.formatUsd(res.buyFeeUsd)))
             appendLine(String.format(Locale.US, "Sell Fee (%.2f%%):  -$%s", res.sellFeePct, ProfitCalculator.formatUsd(res.sellFeeUsd)))
             appendLine(String.format(Locale.US, "Total Fees:       -$%s (%.2f%%)", ProfitCalculator.formatUsd(res.totalFeesUsd), res.totalFeePctDisplay))
             appendLine(String.format(Locale.US, "Gross Sale Value: $%s", ProfitCalculator.formatUsd(res.grossProceedsUsd)))
             appendLine(String.format(Locale.US, "Net Payout:       $%s", ProfitCalculator.formatUsd(res.netProceedsUsd)))
-            append(
-                String.format(
-                    Locale.US,
-                    "Guaranteed Net:   +$%s (+%.2f%%)",
-                    ProfitCalculator.formatUsd(res.netProfitUsd),
-                    res.netProfitPct,
-                ),
-            )
+            append("$summaryLabel $signedNetUsd ($signedNetPct)")
         }
     }
 
